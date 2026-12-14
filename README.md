@@ -15,7 +15,7 @@
 
 ## Основной режим: DINOv2 + GRU, коррекция захвата без детектора
 
-[Полный цикл в WBC-Mjlab](media/replays/warp_stream_v1.mp4) · [Ранняя разгрузка кисти](media/replays/early.mp4) · [Шесть кадров](media/replays/early_sequence.jpg) · [Базовая коррекция в MuJoCo](media/replays/stream.mp4) · [Карта касаний обеих кистей](media/replays/touch.mp4)
+[Полный цикл в WBC-Mjlab](media/replays/warp_stream_v1.webm) · [Ранняя разгрузка кисти](media/replays/early.webm) · [Шесть кадров](media/replays/early_sequence.jpg) · [Базовая коррекция в MuJoCo](media/replays/stream.webm) · [Карта касаний обеих кистей](media/replays/touch.webm)
 
 `make replay-videos` пересобирает видео из сохранённых траекторий в `out/replays/`; витринные копии лежат в `media/replays/`.
 На общем плане слева сверху — время и скорость воспроизведения, справа снизу —
@@ -248,7 +248,7 @@ wbc/.venv/bin/python -m coforobo.policies.reconstruct_warp --render --views out/
 только судье. В двух прогонах DINOv2 без толчка при одинаковом сбросе
 максимум за 20 мс составил 14,33 Н без компенсации (нарушен предел 12 Н)
 и 10,91 Н с компенсацией до 1 мм. [График](out/night/fork_comparison.png) ·
-[Видео с компенсацией](media/replays/warp_compliant_1.mp4) · [Обе оценки](out/night/warp_audit.json).
+[Видео с компенсацией](media/replays/warp_compliant_1.webm) · [Обе оценки](out/night/warp_audit.json).
 
 ### Парная проверка в Wbc-H2-Pickup: результаты, а не демонстрация
 
@@ -360,7 +360,7 @@ wbc/.venv/bin/python -m coforobo.policies.reconstruct_warp --render --views out/
 режиме, не доказательство надёжности на произвольной сцене. Два параметра
 регулятора изменены одновременно. В WBC-Mjlab этот вариант не проверяли.
 
-В [видео 66742/00](media/replays/early.mp4) сдвиг составил 11,47 мм, до включения
+В [видео 66742/00](media/replays/early.webm) сдвиг составил 11,47 мм, до включения
 поправки прошло 192 мс. Пик нормальной силы 9,52 Н, норма среднего вектора
 за 20 мс — 11,94 Н, ход кнопки 6,89 мм, конечный подъём 120,15 мм.
 Проверены оба критерия, но пик полного вектора за **1 мс** составил 12,033 Н,
