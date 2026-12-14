@@ -1,0 +1,141 @@
+"""Export audited episodes into a compact, causal imitation dataset; no world labels in samples."""
+import argparse
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from experiments.common.audit_cell import digest, restore_domain
+from experiments.common.cell_teacher import save
+from experiments.common.cell_view import Eyes
+from experiments.common.dex3 import MAX_N
+from experiments.common.proprio import JOINTS, Packet
+
+CHANNELS = tuple(Packet.__annotations__)
+
+
+def distort(values, scale, rng):
+    """Student-side sensor augmentation, not a change to the teacher servo."""
+    for key, sigma in [('q', .0002), ('dq', .005), ('tau', .025), ('touch', .03)]:
+        x = values[key]
+        x += rng.normal(0., scale*sigma, x.shape).astype('f')
+    np.clip(values['touch'], 0., MAX_N, out=values['touch'])
+    imu = values['imu']
+    imu += rng.standard_normal(imu.shape, dtype=np.float32)*np.array([.0002]*4+[.002]*3+[.05]*3)*scale
+    imu[:, :, :4] /= np.linalg.norm(imu[:, :, :4], axis=2, keepdims=True)
+
+
+def pack(rgb, noise, rng):
+    image = np.hstack(rgb)
+    noisy = image.astype('f')+rng.standard_normal(image.shape, dtype=np.float32)*(1.6*noise)
+    bgr = cv2.cvtColor(np.clip(noisy, 0, 255).astype('uint8'), cv2.COLOR_RGB2BGR)
+    # No chroma resampling across the two-eye seam. 544 is a multiple of the DCT block.
+    ok, encoded = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, 96, cv2.IMWRITE_JPEG_SAMPLING_FACTOR,
+                                           cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444])
+    if not ok:
+        raise ValueError('JPEG encoding failed')
+    return encoded
+
+
+def unpack(encoded):
+    bgr = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+    if bgr is None or bgr.shape != (448, 1088, 3):
+        raise ValueError('Bad stereo pair')
+    return np.stack(np.hsplit(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), 2))
+
+
+def export(folder, dest):
+    folder, dest = Path(folder), Path(dest)
+    info = json.loads((folder/'result.json').read_text())
+    domain = restore_domain(info)
+    receipt = json.loads((folder/'audit.json').read_text())
+    if not info['eligible'] or receipt['steps'] != info['samples'] or max(receipt['errors'].values()) > 1e-8:
+        raise ValueError('Rejected episode')
+    for k in ('world.npz', 'telemetry.npz', 'result.json'):
+        if receipt['inputs'][k] != digest(folder/k):
+            raise ValueError('Record changed since audit')
+    return write_cache(folder, dest, domain, info['source'], digest(folder/'audit.json'))
+
+
+def write_cache(folder, dest, domain, source, audit_digest):
+    """Shared codec for data admitted by the version-specific replay verifier."""
+    dest.mkdir(exist_ok=False, parents=True)
+    rng = np.random.default_rng([domain.seed, 312])
+    with np.load(folder/'telemetry.npz') as sensor:
+        values = {k: sensor[k].astype('f') for k in CHANNELS}
+        desired = sensor['desired'].astype('f')
+    distort(values, domain.noise, rng)
+    for k, x in values.items():
+        if len(x) != len(desired) or not np.isfinite(x).all():
+            raise ValueError('Invalid channel: '+k)
+    with np.load(folder/'world.npz') as world:
+        poses, dose, fields = world['qpos'], world['dose'], world['fields']
+    m, _ = domain.build()
+    eyes = Eyes(m)
+    frames = []
+    try:
+        for j, t in enumerate(range(0, len(poses), 100)):
+            # Use only data available before this integration, never post-step dose.
+            rgb = eyes.frame(poses[t], fields[j], dose[t-1] if t else 0., t).rgb
+            jpeg = pack(rgb, domain.noise, rng)
+            restored = unpack(jpeg)
+            if np.std(restored, axis=(1, 2, 3)).min() < 5.:
+                raise ValueError('Blank camera')
+            frames.append(jpeg)
+    finally:
+        eyes.close()
+    offset = np.r_[0, np.cumsum([len(x) for x in frames])]
+    path = dest/'data.npz'
+    with path.open('xb') as f:
+        np.savez_compressed(f, **values, desired=desired, jpeg=np.concatenate(frames), offset=offset,
+                            lag=domain.lag_ms, rgb_lag=domain.rgb_lag_ms)
+    data = Episode(path)
+    for i in range(len(data)):
+        x, y, mask = data.sample(i)
+        if not mask[0] or not np.isfinite(y).all() or x['sensors'].shape != (10, 221):
+            raise ValueError('Broken action alignment')
+    report = dict(source=source, seed=domain.seed, stress=bool(domain.pulse), samples=len(poses),
+                  codec='JPEG Q96 4:4:4',
+                  stereo=len(frames), decisions=len(data), sha256=digest(path), audit=audit_digest,
+                  sensor_order=JOINTS, actuator_order=[m.actuator(i).name for i in range(m.nu)])
+    save(dest/'ready.json', report)
+    return report
+
+
+class Episode:
+    """Only RGB, proprioception and strictly earlier issued motor targets enter x."""
+    def __init__(self, path):
+        with np.load(path, allow_pickle=False) as data:
+            self.desired = data['desired']
+            self.channels = np.concatenate([data[k].reshape(len(self.desired), -1) for k in CHANNELS], axis=1)
+            self.buf, self.offset = data['jpeg'], data['offset']
+            self.lag, self.rgb_lag = int(data['lag']), int(data['rgb_lag'])
+        if self.lag < 1 or not 1 <= self.rgb_lag < 100:
+            raise ValueError('Invalid sensor lag')
+        self.decisions = np.arange(self.rgb_lag, len(self.desired), 100)
+        if len(self.offset)-1 != (len(self.desired)+99)//100:
+            raise ValueError('Missing exposure')
+
+    def __len__(self):
+        return len(self.decisions)
+
+    def sample(self, i):
+        if not 0 <= i < len(self):
+            raise IndexError(i)
+        t = self.decisions[i]
+        history = np.maximum(0, t-np.arange(9, -1, -1)*10-self.lag)
+        a, b = self.offset[i:i+2]
+        x = dict(rgb=unpack(self.buf[a:b]), sensors=self.channels[history], previous=self.desired[t-1].copy())
+        ahead = t+np.arange(30)*20
+        valid = ahead < len(self.desired)
+        y = self.desired[np.minimum(ahead, len(self.desired)-1)]
+        return x, y, valid
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('folder', type=Path)
+    p.add_argument('dest', type=Path)
+    args = p.parse_args()
+    print(export(args.folder, args.dest))

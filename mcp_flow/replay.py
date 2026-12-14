@@ -1,0 +1,61 @@
+"""Audit one closed episode using applied controls only, no Pi, VLM or IK."""
+import argparse
+import json
+from pathlib import Path
+
+import mujoco as mj
+import numpy as np
+
+from experiments.common.replay_sensors import scene as legacy_scene
+from coforobo.world.pickup_bc import place
+from . import portafilter, tamper
+
+
+def audit(folder):
+    initial = json.loads((folder/'initial.json').read_text())
+    result = json.loads((folder/'result.json').read_text())
+    if 'tamper' in initial and (initial['tamper'] != tamper.VERSION or 'portafilter' not in initial):
+        raise ValueError('Unknown tamper scene')
+    if 'portafilter' not in initial:
+        model = legacy_scene()
+    elif initial['portafilter'] == portafilter.VERSION:
+        model = portafilter.scene(with_tamper='tamper' in initial, fork=initial.get('fork'))
+    else:
+        raise ValueError('Unknown portafilter version')
+    place(model, initial['scene'][:3])
+    data = mj.MjData(model)
+    data.qpos[:] = initial['qpos']
+    tick = 0
+    error = 0.
+    for path in sorted(folder.glob('step_*')):
+        with np.load(path/'world.npz') as world, np.load(path/'telemetry.npz') as telemetry:
+            commands = world['applied']
+            end = tick + len(commands)
+            if tick != world['start_tick'] or end != world['end_tick']:
+                raise ValueError(f'Gap in {path}')
+            desired = telemetry['desired']
+            np.testing.assert_array_equal(desired, np.load(path/'planned.npy')[:len(commands)])
+            np.testing.assert_array_equal(commands, np.clip(telemetry['command'], *model.actuator_ctrlrange.T))
+            before = np.empty((len(commands), model.nq))
+            for i, ctrl in enumerate(commands):
+                before[i] = data.qpos
+                mj.mj_step1(model, data)
+                data.ctrl[:] = ctrl
+                mj.mj_step2(model, data)
+            # A forbidden contact aborts after integration but before the last judge sample.
+            n = len(commands) - int(result['failure'] == 'Unexpected contact' and end == result['ticks'])
+            if n:
+                np.testing.assert_allclose(before[:n], world['qpos'], atol=1e-8, rtol=0)
+            np.testing.assert_allclose(data.qpos, world['end_qpos'], atol=1e-8, rtol=0)
+            np.testing.assert_allclose(data.qvel, world['end_qvel'], atol=1e-7, rtol=0)
+            error = max(error, float(abs(data.qpos-world['end_qpos']).max()))
+            tick = end
+    if tick != result['ticks'] or data.warning.number.any():
+        raise ValueError('Incomplete or unstable replay')
+    return dict(steps=tick, max_boundary_qpos_error=error)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('episode', type=Path)
+    print(json.dumps(audit(parser.parse_args().episode)))

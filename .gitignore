@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+data/
+out/
+/modal
+/modal.txt
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.ralph/
+*.log
+.DS_Store
+wbc/logs/
+wbc/wandb/

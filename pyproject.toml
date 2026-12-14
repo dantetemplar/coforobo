@@ -1,0 +1,33 @@
+[project]
+name = "coforobo"
+version = "0.1.0"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "av>=14",
+    "coforobo-h2",
+    "mujoco>=3.3",
+    "numpy>=2",
+    "opencv-python-headless>=4.10",
+    "pillow>=11",
+    "pyarrow>=18",
+    "scipy>=1.14",
+    "trimesh>=4.12,<5",
+]
+
+[project.optional-dependencies]
+dino = ["torch==2.12.1; sys_platform == 'linux' and platform_machine == 'x86_64'"]
+camera = [
+    "pyzmq>=26",
+]
+teacher = [
+    "mcp>=1.20,<2",
+]
+
+[tool.uv.sources]
+coforobo-h2 = { path = "h2", editable = true }
+torch = [{ index = "pytorch-cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

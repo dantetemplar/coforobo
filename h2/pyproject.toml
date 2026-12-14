@@ -1,0 +1,10 @@
+[build-system]
+requires = ["uv_build>=0.9,<0.10"]
+build-backend = "uv_build"
+
+[project]
+name = "coforobo-h2"
+version = "0.1.0"
+description = "Unitree H2 robot specification shared by plain MuJoCo and wbc-mjlab"
+requires-python = ">=3.11,<3.14"
+dependencies = ["mujoco>=3.3", "numpy>=2"]

@@ -1,0 +1,1 @@
+"""coforobo.perception package."""

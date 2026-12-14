@@ -1,0 +1,1 @@
+"""Coforobo project package."""

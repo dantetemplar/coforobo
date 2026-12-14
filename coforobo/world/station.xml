@@ -1,0 +1,77 @@
+<mujoco>
+  <visual>
+    <global offwidth="960" offheight="720"/>
+    <headlight ambient=".4 .42 .48" diffuse=".55 .55 .55" specular=".25 .25 .25"/>
+    <quality shadowsize="2048"/>
+  </visual>
+  <default>
+    <default class="equipment">
+      <geom type="mesh" contype="0" conaffinity="0" density="0" group="2"/>
+    </default>
+    <default class="proxy">
+      <geom type="box" rgba="0 0 0 0" group="3"/>
+    </default>
+  </default>
+  <asset>
+    <mesh name="grinder_case" file="equipment/grinder_case.obj" inertia="shell"/>
+    <mesh name="grinder_chrome" file="equipment/grinder_chrome.obj" inertia="shell"/>
+    <mesh name="grinder_beans" file="equipment/grinder_beans.obj" inertia="shell"/>
+    <mesh name="grinder_hopper" file="equipment/grinder_hopper.obj" inertia="shell"/>
+    <mesh name="grinder_display" file="equipment/grinder_display.obj" inertia="shell"/>
+    <mesh name="gs3_case" file="equipment/gs3_case.obj" inertia="shell"/>
+    <mesh name="gs3_chrome" file="equipment/gs3_chrome.obj" inertia="shell"/>
+    <mesh name="gs3_satin" file="equipment/gs3_satin.obj" inertia="shell"/>
+    <mesh name="gs3_trim" file="equipment/gs3_trim.obj" inertia="shell"/>
+    <mesh name="gs3_ivory" file="equipment/gs3_ivory.obj" inertia="shell"/>
+    <texture type="skybox" builtin="gradient" rgb1=".2 .24 .31" rgb2=".55 .63 .69" width="256" height="256"/>
+    <material name="steel" rgba=".73 .77 .79 1" specular=".9" shininess=".7"/>
+    <material name="rubber" rgba=".06 .075 .10 1"/>
+    <material name="teal" rgba=".07 .32 .34 1"/>
+    <material name="chrome" rgba=".55 .59 .63 1" specular="1" shininess=".65"/>
+    <material name="satin" rgba=".43 .47 .51 1" specular=".55" shininess=".45"/>
+    <material name="graphite" rgba=".095 .11 .13 1" specular=".45" shininess=".55"/>
+    <material name="tinted_glass" rgba=".45 .61 .65 .27" specular=".8" shininess=".75"/>
+    <material name="beans" rgba=".25 .12 .065 1" specular=".35"/>
+    <material name="lcd" rgba=".25 .85 1 1" emission=".6"/>
+    <material name="ceramic" rgba="1 .94 .83 1"/>
+  </asset>
+  <worldbody>
+    <light pos="-.3 -1 2.4" dir=".45 .6 -1" diffuse=".65 .6 .52"/>
+    <light pos="1 .9 2" dir="-.5 -.4 -1" diffuse=".42 .47 .55" castshadow="false"/>
+    <geom type="plane" size="3 3 .1" rgba=".25 .30 .34 1"/>
+    <geom name="counter" type="box" pos=".54 0 .71" size=".35 .62 .025" rgba=".65 .43 .27 1"/>
+    <geom name="cabinet" type="box" pos=".66 0 .34" size=".22 .60 .34" material="rubber"/>
+    <geom name="mat" type="box" pos=".39 0 .737" size=".17 .127 .002" material="rubber"/>
+    <!-- Mesh origins on the worktop, aligned with the dosing and brewing axes. -->
+    <body name="grinder" pos=".416 .265 .735">
+      <site name="dose_target" pos="0 0 .155" size=".002" rgba="0 0 0 0"/>
+      <geom class="equipment" mesh="grinder_case" material="graphite"/>
+      <geom class="equipment" mesh="grinder_chrome" material="chrome"/>
+      <geom class="equipment" mesh="grinder_beans" material="beans"/>
+      <geom class="equipment" mesh="grinder_hopper" material="tinted_glass"/>
+      <geom class="equipment" mesh="grinder_display" material="lcd"/>
+      <geom class="proxy" pos=".10 0 .013" size=".145 .098 .013"/>
+      <geom class="proxy" pos=".147 0 .16" size=".095 .115 .14"/>
+      <geom name="panel" class="proxy" pos=".020 0 .245" size=".039 .065 .036"/>
+      <geom name="outlet" class="proxy" pos=".022 0 .191" size=".021 .016 .018"/>
+      <geom name="fork" class="proxy" pos=".027 0 .119" size=".024 .044 .007"/>
+      <geom class="proxy" type="cylinder" pos=".123 0 .44" size=".121 .14"/>
+    </body>
+    <body name="espresso" pos=".46 -.315 .735">
+      <site name="group_head" pos="0 0 .241" size=".002" rgba="0 0 0 0"/>
+      <geom class="equipment" mesh="gs3_case" material="teal"/>
+      <geom class="equipment" mesh="gs3_chrome" material="chrome"/>
+      <geom class="equipment" mesh="gs3_satin" material="satin"/>
+      <geom class="equipment" mesh="gs3_trim" material="graphite"/>
+      <geom class="equipment" mesh="gs3_ivory" material="ceramic"/>
+      <geom class="proxy" pos=".033 0 .05" size=".144 .145 .05"/>
+      <geom class="proxy" pos=".225 0 .19" size=".16 .16 .115"/>
+      <geom class="proxy" type="cylinder" pos="0 0 .284" size=".043 .043"/>
+      <body name="cup" pos="0 0 .101">
+        <geom type="cylinder" pos="0 0 .034" size=".039 .034" material="ceramic"/>
+        <geom type="cylinder" pos="0 0 .068" size=".034 .001" rgba=".49 .39 .3 1"/>
+        <geom type="sphere" pos="0 .043 .037" size=".015" material="ceramic"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>
