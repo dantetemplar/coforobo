@@ -8,7 +8,7 @@ from scipy.spatial.transform import Rotation
 
 from coforobo.perception.head_camera import FOCAL, PRINCIPAL
 
-View = Literal['collage', 'top', 'oblique', 'side', 'stereo']
+View = Literal['collage', 'top', 'oblique', 'side', 'stereo', 'depth']
 # MuJoCo orbit azimuth, elevation, range (mm). Top: +X right, +Y up.
 PRESETS = {'top': (90, -90, 460), 'oblique': (300, -56, 610), 'side': (310, -12, 465)}
 HEIGHT, WIDTH = 640, 896
@@ -183,7 +183,7 @@ class InspectionCamera:
         self.configure('collage')
 
     def configure(self, view, azimuth_deg=None, elevation_deg=None, distance_mm=None, lookat_mm=None, axes=True):
-        if view in ('collage', 'stereo'):
+        if view in ('collage', 'stereo', 'depth'):
             if any(v is not None for v in (azimuth_deg, elevation_deg, distance_mm, lookat_mm)):
                 raise ValueError('Fixed view. Use top, oblique or side to orbit.')
             self.settings = dict(view=view, axes=axes if view == 'collage' else False)
@@ -241,7 +241,7 @@ class InspectionCamera:
         self._collage_tick = tick
         return self._cached_collage
 
-    def render(self, data, pair, preview_mm=None, *, tick=None):
+    def render(self, data, pair, preview_mm=None, *, tick=None, depth=None, valid=None):
         view = self.settings['view']
         meta = dict(**self.settings, mat_center_top_mm=self.surface.round(3).tolist())
         if view == 'collage':
@@ -250,6 +250,14 @@ class InspectionCamera:
         elif view == 'stereo':
             raw = np.hstack(pair.rgb)
             matrices = [projection(o*1000, rot, FOCAL, PRINCIPAL) for o, rot in zip(pair.origins, pair.rotations)]
+        elif view == 'depth':
+            if depth is None or valid is None:
+                raise ValueError('Depth map unavailable for this frame')
+            from .depth import visualize
+            raw = visualize(depth, valid)
+            matrices = []
+            meta['depth_units'] = 'm'
+            meta['depth_colormap'] = 'turbo; black invalid'
         else:
             raw, P = self._render_view(data, self.cam)
             matrices = [P]

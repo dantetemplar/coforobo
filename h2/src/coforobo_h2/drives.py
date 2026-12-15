@@ -3,6 +3,9 @@
 Official H2 position-PD configuration from unitreerobotics/unitree_rl_lab,
 branch isaaclab3.0, UNITREE_H2_CFG (assets/robots/unitree.py):
 effort and velocity limits, stiffness/damping, armature=0.01.
+The same Kp/Kd, effort limits and armature are listed in
+unitreerobotics/unitree_rl_mjlab, src/assets/robots/unitree_h2/h2_constants.py.
+See h2/README.md for pinned source links and asset provenance.
 Joint damping 0.05, default armature 0.01 and joint frictionloss 0.2 come
 from Unitree's data/h2/h2_mujoco.xml. Dex3 hand actuators are not part of
 the H2 body tables; their model values are unchanged. kp/kd are commanded
@@ -14,9 +17,26 @@ Single source of truth for both runtimes:
 - wbc-mjlab: ``apply_spec(spec)`` in the entity ``spec_fn`` plus the kp/kd
   table exposed by ``coforobo_h2.model.pd_gains``.
 """
+from __future__ import annotations
+
 import re
+from collections.abc import Iterable
+from typing import Protocol, TypedDict
+
+import mujoco as mj
+import numpy as np
 
 VERSION = 'h2-official-drives-1'
+
+
+class DriveParams(TypedDict):
+    kp: float
+    kd: float
+    effort: float
+    velocity: float
+    armature: float
+    group: str
+    source: str
 # group -> (kp, kd, effort_limit, velocity_limit, armature)
 RL_LAB = {
     'hip': (200., 4., 360., 20., .01),
@@ -41,20 +61,25 @@ GROUPS = [
 ]
 
 
-def params(name):
+def params(name: str) -> DriveParams | None:
     for pattern, group in GROUPS:
         if re.fullmatch(pattern, name):
             kp, kd, effort, velocity, armature = RL_LAB[group]
-            return dict(kp=kp, kd=kd, effort=effort, velocity=velocity, armature=armature,
-                        group=group, source='unitree_rl_lab isaaclab3.0 UNITREE_H2_CFG')
+            return DriveParams(kp=kp, kd=kd, effort=effort, velocity=velocity, armature=armature,
+                           group=group, source='unitree_rl_lab isaaclab3.0 UNITREE_H2_CFG')
     return None
 
 
-def table(names):
-    return {n: params(n) for n in names if params(n) is not None}
+def table(names: Iterable[str]) -> dict[str, DriveParams]:
+    result: dict[str, DriveParams] = {}
+    for n in names:
+        value = params(n)
+        if value is not None:
+            result[n] = value
+    return result
 
 
-def apply(model):
+def apply(model: mj.MjModel) -> dict[str, DriveParams]:
     """Rewrite body position servos of a compiled model in place; returns changed joints."""
     changed = {}
     for a in range(model.nu):
@@ -76,18 +101,16 @@ def apply(model):
     return changed
 
 
-def apply_spec(spec):
+def apply_spec(spec: mj.MjSpec) -> dict[str, DriveParams]:
     """Apply the same table to an uncompiled MjSpec (mjlab entity ``spec_fn``)."""
-    import mujoco
-
     changed = {}
     for actuator in spec.actuators:
         name = actuator.target or actuator.name
         p = params(name)
         if p is None:
             continue
-        if (actuator.gaintype != mujoco.mjtGain.mjGAIN_FIXED
-                or actuator.biastype != mujoco.mjtBias.mjBIAS_AFFINE):
+        if (actuator.gaintype != mj.mjtGain.mjGAIN_FIXED
+                or actuator.biastype != mj.mjtBias.mjBIAS_AFFINE):
             raise ValueError(f'Expected a position servo for {name!r}')
         actuator.gainprm[0] = p['kp']
         actuator.biasprm[0] = 0.
@@ -100,8 +123,15 @@ def apply_spec(spec):
     return changed
 
 
-def sync_servo(model, servo):
+class ServoGains(Protocol):
+    kp: np.ndarray
+    kv: np.ndarray
+
+
+def sync_servo(model: mj.MjModel, servo: ServoGains) -> ServoGains:
     """Make h2_servo's internal gains match the model (gravity and speed feedforward)."""
     servo.kp = model.actuator_gainprm[:, 0].copy()
     servo.kv = -model.actuator_biasprm[:, 2].copy()
+    if hasattr(servo, 'force_range'):
+        setattr(servo, 'force_range', model.actuator_forcerange.copy())
     return servo

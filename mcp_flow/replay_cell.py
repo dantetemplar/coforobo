@@ -3,9 +3,9 @@ import argparse
 import json
 from pathlib import Path
 
-from experiments.common.cell import Domain
-from experiments.common.cell_teacher import Teacher
-from experiments.common.audit_cell import verify_pi
+from coforobo.audit.audit_cell import verify_pi
+from coforobo.env.cell import Domain
+from coforobo.teacher.core import Teacher
 
 
 def replay(folder, output):

@@ -1,1 +1,0 @@
-"""experiments.bare experiment group."""

@@ -1,1 +1,0 @@
-"""experiments.tamping experiment group."""

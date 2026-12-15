@@ -10,7 +10,7 @@ import mujoco as mj
 from . import drives
 
 
-def _apply(path=None) -> mj.MjSpec:
+def _apply(path: str | Path | None = None) -> mj.MjSpec:
     if path is None:
         from . import assembly
 
@@ -19,7 +19,7 @@ def _apply(path=None) -> mj.MjSpec:
     return mj.MjSpec.from_file(str(Path(path)))
 
 
-def spec(path=None) -> mj.MjSpec:
+def spec(path: str | Path | None = None) -> mj.MjSpec:
     """Load an H2 MJCF and apply the official Unitree drive table to body joints.
 
     With no path, assemble the bundled H2 + Dex3-1 hands + stereo cameras.
@@ -29,12 +29,12 @@ def spec(path=None) -> mj.MjSpec:
     return result
 
 
-def load(path=None) -> mj.MjModel:
+def load(path: str | Path | None = None) -> mj.MjModel:
     """Compile an H2 MJCF with the official drive table applied."""
     return spec(path).compile()
 
 
-def pd_gains(path) -> tuple[dict[str, float], dict[str, float]]:
+def pd_gains(path: str | Path) -> tuple[dict[str, float], dict[str, float]]:
     """Per-joint (stiffness, damping): official table for body joints, XML for Dex3 hands.
 
     wbc-mjlab's tracking-params exporter expects an explicit gain per joint even

@@ -10,11 +10,12 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult
 from scipy.spatial.transform import Rotation
 
-from experiments.common.cell_teacher import save
-from experiments.common.cell_view import Eyes, SurfaceView
+from coforobo.rendering import Eyes, SurfaceView
+from coforobo.util import save
+
 from .cell import MODEL, launch
 from .server import Lab
-from .spatial_teacher import Spatial, TCP, VERSION, tcp
+from .spatial_teacher import TCP, VERSION, Spatial, tcp
 from .views import InspectionCamera, object_pose
 
 TASK = '''Ты оператор-учитель одного физического эксперимента H2 в MuJoCo. Можешь работать только через h2 MCP.

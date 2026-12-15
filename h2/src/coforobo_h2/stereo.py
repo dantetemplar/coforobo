@@ -1,7 +1,10 @@
 """H2 head stereo: fixed camera capture and pinhole geometry (numpy only)."""
+from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Protocol
 
+import mujoco as mj
 import numpy as np
 
 from . import params
@@ -20,7 +23,12 @@ class StereoPair:
     rotations: np.ndarray # (2, 3, 3), optical axes (right, down, forward) in world
 
 
-def capture(renderer, data):
+class RendererLike(Protocol):
+    def update_scene(self, data: mj.MjData, *, camera: str) -> None: ...
+    def render(self) -> np.ndarray: ...
+
+
+def capture(renderer: RendererLike, data: mj.MjData) -> StereoPair:
     """Two fixed cameras, one physics instant. Head pose via forward kinematics."""
     images, origins, rotations = [], [], []
     for name in EYES:
@@ -32,12 +40,12 @@ def capture(renderer, data):
     return StereoPair(np.stack(images), np.stack(origins), np.stack(rotations))
 
 
-def project(points, origin, rotation):
+def project(points: np.ndarray, origin: np.ndarray, rotation: np.ndarray) -> np.ndarray:
     local = (points - origin) @ rotation
     return local[..., :2] * FOCAL / local[..., 2:] + PRINCIPAL
 
 
-def on_plane(uv, origin, rotation, z):
+def on_plane(uv: np.ndarray, origin: np.ndarray, rotation: np.ndarray, z: float) -> np.ndarray:
     xy = (uv - PRINCIPAL) / FOCAL
     rays = np.concatenate((xy, np.ones_like(xy[..., :1])), axis=-1) @ rotation.T
     if np.any(rays[..., 2] >= -.1):

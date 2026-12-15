@@ -14,3 +14,7 @@ PICK_ID = "h2pickup"
 PICK_XML = OUT / "wbc_pickup_h2.xml"
 HOLDER_XML = OUT / "wbc_holder.xml"
 PICK_CLIP = PROJECT / "data" / PICK_ID / "pickup" / "npz" / "pickup.npz"
+
+# mjlab entity/task conventions used by this extension.
+IMU_SENSOR = 'robot/imu_ang_vel'
+ACTION_SCALE = .08

@@ -2,18 +2,20 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 from typing import Literal
 
 import cv2
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult
 
-from experiments.common.cell import Domain
-from experiments.common.cell_teacher import Teacher, save
-from experiments.common.cell_view import Eyes, SurfaceView
+from coforobo.env.cell import Domain
+from coforobo.rendering import Eyes, SurfaceView
+from coforobo.teacher.core import Teacher
+from coforobo.util import save
+
 from .launch import ROOT, index_calls
 from .server import Lab
 from .views import InspectionCamera, object_pose

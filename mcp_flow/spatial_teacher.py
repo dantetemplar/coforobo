@@ -1,18 +1,43 @@
 """Bounded Cartesian waypoint editor for the privileged, continuously held H2 teacher."""
+from dataclasses import asdict
+
 import mujoco as mj
 import numpy as np
 from scipy.interpolate import CubicSpline, PchipInterpolator
 from scipy.spatial.transform import Rotation
 
-from experiments.common.held_press import HeldTamp, PLACE
-from experiments.common.press_cell import Station
-from experiments.tamping.run_tamp_fix import record
+from coforobo.audit.tamp_score import assess
+from coforobo.env.press_cell import Station
+from coforobo.teacher.held_press import PLACE, HeldTamp
+from coforobo.util import save
 
 VERSION = 'spatial-1'
 GRIP = (36.5, .012, 1.465, 1.432, 16., 55., .115)
 PRESS = (90., .025, .09, .005, .35, .024)
 SIDES = {'left': (slice(24, 31), slice(23, 30)), 'right': (slice(38, 45), slice(37, 44))}
 TCP = {'left': np.array([.094, -.074, 0.]), 'right': np.array([.100, .0365, 0.])}
+
+
+def record(t, folder, failure, grip, press, clearance, release_holder, placement, *, operator=None):
+    c, b = t.cell, t.bed
+    folder.mkdir(parents=True, exist_ok=False)
+    info = dict(domain=asdict(c.domain), failure=failure, grip=grip, press=press,
+                clearance=clearance, return_tick=c.return_tick, stages=t.stages,
+                bulk=b.bulk, distribution=t.spread)
+    if operator is not None:
+        info['operator'] = operator
+    save(folder/'initial.json', info)
+    w = {k: np.asarray(v[:t.tick]) for k, v in c.trace.items() if v}
+    w.update(fields=np.asarray(c.fields), end_qpos=c.data.qpos, end_qvel=c.data.qvel,
+             spill=b.lost, final_surface=b.surface(), density=b.density,
+             initial_height=b.initial, loose=b.h, dt=.001)
+    with (folder/'world.npz').open('xb') as f:
+        np.savez_compressed(f, **w)
+    c.controller.save(folder/'telemetry.npz')
+    report = assess(w, failure)
+    save(folder/'result.json', report)
+    print(report)
+    return report
 
 
 def vector(values, bounds):

@@ -1,1 +1,0 @@
-"""experiments.perception experiment group."""

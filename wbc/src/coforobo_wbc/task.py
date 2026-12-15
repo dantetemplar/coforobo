@@ -2,6 +2,7 @@
 import torch
 
 from . import FPS
+from .compat import clip_finished
 
 
 def load(env, name):
@@ -29,8 +30,7 @@ def coffee_state(env):
 
 def end_of_clip(env):
     # Reset the station and dosing state too, not only WBC's motion cursor.
-    cmd = env.command_manager.get_term("motion")
-    return cmd.time_steps + 1 >= cmd.motion.segment_end_idx[cmd.trajectory_ids]
+    return clip_finished(env)
 
 
 class DoseCycle:

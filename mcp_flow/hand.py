@@ -3,9 +3,9 @@ import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from coforobo.world.motion import ik, smooth_path
-from coforobo.world.pickup_bc import park
-from coforobo.world.pickup_motion import FINGERS, OPEN, TOUCH, PINCH, arm_bounds, arm_ids, home_pose
+from coforobo.policy.pickup_bc import park
+from coforobo.scene.motion import ik, smooth_path
+from coforobo.scene.pickup_motion import FINGERS, OPEN, PINCH, TOUCH, arm_bounds, arm_ids, home_pose
 
 # Centre between the finger pads in the left hand mount frame (m).
 TCP = np.array([.094, -.074, 0.])

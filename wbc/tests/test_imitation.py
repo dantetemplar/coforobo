@@ -5,12 +5,11 @@ from unittest.mock import patch
 import mujoco as mj
 import numpy as np
 import torch
+from coforobo_wbc import FPS, OUT, TASK
+from coforobo_wbc.clone import CHECKPOINT, ArmNet, Clone
+from coforobo_wbc.library import directory, offset
 from mjlab.scene import Scene
 from mjlab.tasks.registry import load_env_cfg
-
-from coforobo_wbc import OUT, FPS, TASK
-from coforobo_wbc.clone import ArmNet, Clone, CHECKPOINT
-from coforobo_wbc.library import directory, offset
 
 
 class Cloning(unittest.TestCase):

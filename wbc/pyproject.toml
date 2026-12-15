@@ -6,7 +6,7 @@ build-backend = "uv_build"
 name = "coforobo-wbc"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
-dependencies = ["wbc-mjlab==0.0.6", "warp-lang==1.14.0", "coforobo-h2"]
+dependencies = ["mjlab==1.6.1", "wbc-mjlab==0.0.6", "warp-lang==1.14.0", "coforobo-h2"]
 
 [project.optional-dependencies]
 cpu = ["torch==2.12.1", "torchvision==0.27.1"]

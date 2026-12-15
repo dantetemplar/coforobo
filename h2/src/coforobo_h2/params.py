@@ -7,8 +7,6 @@ PELVIS_Z = 1.04252
 # Ankle pitch links bound the sole pads; 58 mm below the link frame.
 FOOT_BODY_NAMES = ('left_ankle_pitch_link', 'right_ankle_pitch_link')
 FOOT_SOLE_Z = .058
-IMU_SENSOR = 'robot/imu_ang_vel'
-ACTION_SCALE = .08
 # H2 stereo head cameras (see assembly.mount_eyes).
 CAMERA_NAMES = ('head_left', 'head_right')
 CAMERA_ROWS = 448

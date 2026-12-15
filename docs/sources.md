@@ -10,7 +10,7 @@
 
 [Генератор модели](../mcp_flow/portafilter.py) · [вид сверху и снизу](bottomless.jpg) · [генератор](../mcp_flow/portafilter.py).
 
-- Ручка, торцевые скругления и шейка взяты из [La Marzocco Home GS3 Espresso Machine](https://sketchfab.com/3d-models/la-marzocco-home-gs3-espresso-machine-59efee4d73ee415198eba03e0704d3f8) автора [mvmvsvn](https://sketchfab.com/mvmvsvn), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Оригинал GLB из Objaverse закреплён в `fetch.py`. Рукоятка выровнена, изменены длина, цвет и расположение. Исходная сплошная головка не используется. Производная GLB — CC BY 4.0.
+- Ручка, торцевые скругления и шейка взяты из [La Marzocco Home GS3 Espresso Machine](https://sketchfab.com/3d-models/la-marzocco-home-gs3-espresso-machine-59efee4d73ee415198eba03e0704d3f8) автора [mvmvsvn](https://sketchfab.com/mvmvsvn), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Оригинал — [GLB из Objaverse](https://huggingface.co/datasets/allenai/objaverse/resolve/d77892b9b88fbd7967754d6f022fe8fe2bec15a9/glbs/000-003/59efee4d73ee415198eba03e0704d3f8.glb). Рукоятка выровнена, изменены длина, цвет и расположение. Исходная сплошная головка не используется. Производная GLB — CC BY 4.0.
 - Ориентир по типоразмеру — [Yozcoffee 58 mm E61 Bottomless](https://yozcoffee.com/products/58mm-e61-bottomless-portafilter-woodgrain). Это **не заводской CAD** Yozcoffee или La Marzocco. Кольцо с ушками, корзина с внутренним диаметром 58 мм, перфорированный фильтр и ножка спроектированы для симуляции. Общая длина по оси около 230 мм, размах ушек 82 мм. Отдельные части GLB в MuJoCo закреплены на одном теле, извлечение корзины и движение жидкости не моделируются.
 - Перфорация геометрическая, для контактов дно корзины заменено тонким диском, стенки — кольцом из 24 сегментов. Для ручки, шейки и опоры используются выпуклые оболочки. Низ фильтра и ножки расположен на 26 мм ниже начала координат корзины. Масса 380 г, инерция и трение ручки сохранены из прежней сцены, не измерены на реальном изделии.
 - Экспорт: `.venv/bin/python -m mcp_flow.portafilter` из корня. GLB в метрах, Y вверх, в MuJoCo Z вверх. Для обучения не смешивать старые и новые записи без учёта версии модели.
@@ -39,10 +39,10 @@
 только движение к кофемолке, остальные фазы синтезирует контроллер H2.
 
 > Видеофайлы DK1 (`data/camera0.mp4`, `data/camera0.prefix.mp4`) и кэш BARISTA
-> (`data/barista/`, включая `.mp4`) локально не хранятся. При необходимости они
-> восстанавливаются командами `uv run --locked python -m coforobo.world.fetch`
-> (плюс `demonstrations.py`) и `make barista`; в репозитории остаются только
-> ссылки на первоисточники и производная разметка/треки.
+> (`data/barista/`, включая `.mp4`) локально не хранятся. Исходные файлы:
+> [`data/chunk-000/file-000.parquet`](https://huggingface.co/datasets/apaszynska/portafilter-regrasp-v6-slow-sticker-merged-remapped-clean/resolve/ae336a838710b81f7bf83c2b2c4e1ce0da8f7fa7/data/chunk-000/file-000.parquet)
+> и [`videos/observation.images.camera_0/chunk-000/file-000.mp4`](https://huggingface.co/datasets/apaszynska/portafilter-regrasp-v6-slow-sticker-merged-remapped-clean/resolve/ae336a838710b81f7bf83c2b2c4e1ce0da8f7fa7/videos/observation.images.camera_0/chunk-000/file-000.mp4);
+> в репозитории остаются только ссылки на первоисточники и производная разметка/треки.
 
 ## Человеческие демонстрации: отдельно от обучения
 

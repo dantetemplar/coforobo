@@ -10,10 +10,13 @@ import numpy as np
 import trimesh
 from scipy.spatial import Delaunay
 
-from experiments.common.replay_sensors import scene_spec
-from coforobo.world.equipment import PORTAFILTER
-from coforobo.world.fetch import EQUIPMENT
+from coforobo.paths import DATA
+from coforobo.scene.equipment import PORTAFILTER
+from coforobo.scene.replay_sensors import scene_spec
+
 from . import tamper
+
+EQUIPMENT = DATA / "equipment"
 
 VERSION = 'bottomless-58-heel-v1'
 SOURCE = EQUIPMENT/'gs3.glb'
@@ -82,7 +85,7 @@ def parts():
 def scene(*, with_tamper=True, fork=None):
     spec = build_spec(with_tamper=with_tamper)
     if fork is not None:
-        from experiments.common.grinder_fork import install as install_fork
+        from coforobo.scene.grinder_fork import install as install_fork
         install_fork(spec, fork)
     return spec.compile()
 

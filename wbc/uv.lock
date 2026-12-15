@@ -202,6 +202,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "coforobo-h2", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
+    { name = "mjlab", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
     { name = "warp-lang", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
     { name = "wbc-mjlab", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
 ]
@@ -222,6 +223,7 @@ feedback = [
 [package.metadata]
 requires-dist = [
     { name = "coforobo-h2", editable = "../h2" },
+    { name = "mjlab", specifier = "==1.6.1" },
     { name = "opencv-python-headless", marker = "extra == 'feedback'", specifier = ">=4.10" },
     { name = "torch", marker = "extra == 'cpu'", specifier = "==2.12.1", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "coforobo-wbc", extra = "cpu" } },
     { name = "torch", marker = "extra == 'cu128'", specifier = "==2.11.0", index = "https://download.pytorch.org/whl/cu128", conflict = { package = "coforobo-wbc", extra = "cu128" } },

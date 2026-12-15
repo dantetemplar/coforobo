@@ -5,9 +5,11 @@ from pathlib import Path
 
 import mujoco as mj
 import numpy as np
+from coforobo_h2 import drives
 
-from experiments.common.replay_sensors import scene as legacy_scene
-from coforobo.world.pickup_bc import place
+from coforobo.policy.pickup_bc import place
+from coforobo.scene.replay_sensors import scene as legacy_scene
+
 from . import portafilter, tamper
 
 
@@ -22,14 +24,19 @@ def audit(folder):
         model = portafilter.scene(with_tamper='tamper' in initial, fork=initial.get('fork'))
     else:
         raise ValueError('Unknown portafilter version')
+    official = initial.get('drives') == 'unitree_rl_lab/teacher_ff'
+    if official:
+        drives.apply(model)
     place(model, initial['scene'][:3])
     data = mj.MjData(model)
+    dofs = model.jnt_dofadr[model.actuator_trnid[:, 0]]
     data.qpos[:] = initial['qpos']
     tick = 0
     error = 0.
     for path in sorted(folder.glob('step_*')):
         with np.load(path/'world.npz') as world, np.load(path/'telemetry.npz') as telemetry:
             commands = world['applied']
+            tau_ff = world['tau_ff'] if 'tau_ff' in world and world['tau_ff'].size else np.zeros((len(commands), model.nu), 'f')
             end = tick + len(commands)
             if tick != world['start_tick'] or end != world['end_tick']:
                 raise ValueError(f'Gap in {path}')
@@ -41,6 +48,9 @@ def audit(folder):
                 before[i] = data.qpos
                 mj.mj_step1(model, data)
                 data.ctrl[:] = ctrl
+                data.qfrc_applied[:] = 0.
+                if official and tau_ff.shape[0] == len(commands):
+                    data.qfrc_applied[dofs] = tau_ff[i]
                 mj.mj_step2(model, data)
             # A forbidden contact aborts after integration but before the last judge sample.
             n = len(commands) - int(result['failure'] == 'Unexpected contact' and end == result['ticks'])

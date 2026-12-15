@@ -1,14 +1,13 @@
 """Independent portable holder, WBC registration and grip-gated rewards."""
-from types import SimpleNamespace
 import unittest
+from types import SimpleNamespace
 
 import mujoco as mj
 import numpy as np
 import torch
-from mjlab.tasks.registry import load_env_cfg
-
 from coforobo_wbc import HOLDER_XML, PICK_CLIP, PICK_TASK, PICK_XML
 from coforobo_wbc.task import DoseCycle, load
+from mjlab.tasks.registry import load_env_cfg
 
 
 class PickupWbcTest(unittest.TestCase):

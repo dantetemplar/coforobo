@@ -1,7 +1,7 @@
 """Convert only accepted teachers, splitting by recording before augmentation."""
 import json
-from pathlib import Path
 import re
+from pathlib import Path
 
 import mujoco as mj
 import numpy as np

@@ -1,27 +1,22 @@
 """Frozen Meta DINOv2 ViT-S/14 patch features for the H2 binocular input."""
-import argparse
-import hashlib
-from pathlib import Path
+from __future__ import annotations
+
 from urllib.request import urlretrieve
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 
-ROOT = Path(__file__).resolve().parents[2]
-OUT = ROOT / 'out'
+from coforobo.paths import DATA, OUT
+from coforobo.util import digest
+
 SOURCE = 'https://dl.fbaipublicfiles.com/dinov2/dinov2_vits14/dinov2_vits14_pretrain.pth'
 SHA256 = 'b938bf1bc15cd2ec0feacfe3a1bb553fe8ea9ca46a7e1d8d00217f29aef60cd9'
-WEIGHTS = ROOT / 'data/dino/dinov2_vits14_pretrain.pth'
+WEIGHTS = DATA / 'dino/dinov2_vits14_pretrain.pth'
 CACHE = OUT / 'dino/dino_tokens.npy'
 
 
-def digest(path):
-    with path.open('rb') as f:
-        return hashlib.file_digest(f, 'sha256').hexdigest()
-
-
-def fetch():
+def fetch() -> None:
     if WEIGHTS.exists() and digest(WEIGHTS) == SHA256:
         return
     WEIGHTS.parent.mkdir(parents=True, exist_ok=True)
@@ -32,7 +27,7 @@ def fetch():
     temp.replace(WEIGHTS)
 
 
-def crop(rgb):
+def crop(rgb: np.ndarray) -> np.ndarray:
     # The same fixed field of view as the stored teacher observations. No
     # tracking, world geometry, segmentation, depth or camera extrinsics.
     if rgb.shape != (2, 448, 544, 3) or rgb.dtype != np.uint8:
@@ -42,7 +37,7 @@ def crop(rgb):
 
 class Dino:
     """Inference-only ViT-S/14, using the official state dict without hub code."""
-    def __init__(self):
+    def __init__(self) -> None:
         if digest(WEIGHTS) != SHA256:
             raise ValueError('Unexpected DINOv2 weights')
         self.params = torch.load(WEIGHTS, map_location='cpu', weights_only=True)
@@ -53,7 +48,7 @@ class Dino:
         self.position = torch.cat([position[:, :1], grid.flatten(2).transpose(1, 2)], dim=1)
 
     @torch.no_grad()
-    def accelerate(self, *, graph=True):
+    def accelerate(self, *, graph: bool = True) -> Dino:
         """Move just this frozen ViT to CUDA, retaining a synchronous CPU interface.
 
         Capture the fixed single-stereo-pair graph only after warmup. No input
@@ -79,7 +74,7 @@ class Dino:
         return self
 
     @torch.no_grad()
-    def __call__(self, images):
+    def __call__(self, images: np.ndarray) -> torch.Tensor:
         if images.shape[1:] != (2, 144, 176, 3) or images.dtype != np.uint8:
             raise ValueError('Expected a batch of stereo workspace patches')
         x = torch.from_numpy(np.ascontiguousarray(images[:, :, 2:-2, 4:-4])).float()
@@ -91,7 +86,7 @@ class Dino:
             return self.static_output.cpu()
         return self._forward(x.to(self.position.device)).cpu()
 
-    def _forward(self, x):
+    def _forward(self, x: torch.Tensor) -> torch.Tensor:
         p = self.params
         batch = len(x) // 2
         x = F.conv2d(x, p['patch_embed.proj.weight'], p['patch_embed.proj.bias'], stride=14)
@@ -101,14 +96,15 @@ class Dino:
         for i in range(12):
             prefix = f'blocks.{i}.'
 
-            def norm(a, name):
+            def norm(a: torch.Tensor, name: str) -> torch.Tensor:
                 return F.layer_norm(a, (384,), p[prefix+name+'.weight'], p[prefix+name+'.bias'], 1e-6)
 
-            def linear(a, name):
+            def linear(a: torch.Tensor, name: str) -> torch.Tensor:
                 return F.linear(a, p[prefix+name+'.weight'], p[prefix+name+'.bias'])
 
             qkv = linear(norm(x, 'norm1'), 'attn.qkv').view(len(x), 121, 3, 6, 64)
-            z = F.scaled_dot_product_attention(*qkv.permute(2, 0, 3, 1, 4).unbind(0))
+            q, k, v = torch.unbind(torch.permute(qkv, (2, 0, 3, 1, 4)), 0)
+            z = F.scaled_dot_product_attention(q, k, v)
             x = x + p[prefix+'ls1.gamma'] * linear(z.transpose(1, 2).reshape_as(x), 'attn.proj')
             z = F.gelu(linear(norm(x, 'norm2'), 'mlp.fc1'))
             x = x + p[prefix+'ls2.gamma'] * linear(z, 'mlp.fc2')
@@ -118,7 +114,7 @@ class Dino:
         return torch.stack(outputs, dim=1)
 
 
-def cache():
+def cache() -> None:
     fetch()
     encoder = Dino()
     with np.load(OUT / 'policy/policy_images.npz') as data:
@@ -132,14 +128,3 @@ def cache():
             print('DINOv2:', i, '/', len(images), flush=True)
     tokens.flush()
     partial.replace(CACHE)
-
-
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--fetch-only', action='store_true')
-    args = parser.parse_args()
-    torch.set_num_threads(4)
-    if args.fetch_only:
-        fetch()
-    else:
-        cache()

@@ -1,14 +1,13 @@
 """Run after coffee-prepare. No GPU or training required."""
-from types import SimpleNamespace
 import unittest
+from types import SimpleNamespace
 
 import mujoco as mj
 import numpy as np
 import torch
-from mjlab.tasks.registry import load_env_cfg
-
 from coforobo_wbc import CLIP, FPS, ROBOT_XML, STATION_XML, TASK
 from coforobo_wbc.task import DoseCycle
+from mjlab.tasks.registry import load_env_cfg
 
 
 class Models(unittest.TestCase):

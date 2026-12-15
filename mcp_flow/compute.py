@@ -1,11 +1,11 @@
 """One short, isolated CPU calculation on the current teacher observation (Linux)."""
 import json
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import sysconfig
 import tempfile
+from pathlib import Path
 
 import numpy as np
 
@@ -16,11 +16,13 @@ sys.path.insert(0, '/pkgs')
 import numpy as np, cv2
 cv2.setNumThreads(1)
 rgb = np.load('/input/rgb.npy', allow_pickle=False)
+depth = np.load('/input/depth.npy', allow_pickle=False)
+valid = np.load('/input/valid.npy', allow_pickle=False)
 with open('/input/obs.json') as f:
     obs = json.load(f)
 camera = obs['camera']
-Ps = np.array(camera['P_mm'])
-P = Ps[0]
+Ps = np.array(camera['P_mm']) if camera.get('P_mm') else np.zeros((0, 3, 4))
+P = Ps[0] if len(Ps) else np.zeros((3, 4))
 if camera['view'] == 'collage':
     w, h = camera['tile_wh']
     tiles = {name: rgb[i//2*h:(i//2+1)*h, i%2*w:(i%2+1)*w] for i, name in enumerate(camera['panels'])}
@@ -29,7 +31,7 @@ with open('/input/code.py') as f:
 '''
 
 
-def calculate(code, obs, rgb):
+def calculate(code, obs, rgb, depth=None, valid=None):
     if len(code.encode()) > 12000:
         raise ValueError('Limit: 12000 bytes of Python per call')
     if not shutil.which('bwrap') or not shutil.which('prlimit'):
@@ -57,6 +59,11 @@ def calculate(code, obs, rgb):
         (data/'code.py').write_text(code)
         (data/'obs.json').write_text(json.dumps(obs, allow_nan=False))
         np.save(data/'rgb.npy', rgb, allow_pickle=False)
+        if depth is None or valid is None:
+            depth = np.full(rgb.shape[:2], np.nan, dtype='f')
+            valid = np.zeros(rgb.shape[:2], dtype=bool)
+        np.save(data/'depth.npy', depth, allow_pickle=False)
+        np.save(data/'valid.npy', valid, allow_pickle=False)
         cmd += ['--ro-bind', tmp, '/input', '--remount-ro', '/', '/prlimit', '--cpu=3', '--as=1073741824',
                 '--nproc=1', '--fsize=16384', '--core=0', '--nofile=64',
                 '/python' if stdlib.is_relative_to('/usr') else '/runtime/bin/python', '-ISB', '-c', WORKER]

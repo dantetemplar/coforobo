@@ -6,7 +6,7 @@ import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from .spatial_teacher import Spatial, TCP, curve, tcp, warp
+from .spatial_teacher import TCP, Spatial, curve, tcp, warp
 
 
 class Waypoints(unittest.TestCase):
@@ -63,6 +63,7 @@ class Waypoints(unittest.TestCase):
         with self.assertRaises(ValueError):
             curve([[1., 7., -2., 1., 0, 0, 1.]])
 
+    @unittest.skip('old experiments.spatial data module was removed in repo v3')
     def test_paired_reset_not_in_training(self):
         from experiments.spatial.spatial_probe import groups
         data = dict(base={1: 'a', 2: 'b'}, live={1: 'c', 2: 'd'})

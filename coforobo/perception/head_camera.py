@@ -1,18 +1,18 @@
 """Coffee station perception from the rectified H2 head stereo."""
+from __future__ import annotations
+
 import cv2
 import numpy as np
+from coforobo_h2.stereo import COLS, EYES, FOCAL, PRINCIPAL, ROWS, StereoPair, on_plane, project
+from coforobo_h2.stereo import capture as capture
 from scipy.optimize import least_squares
-
-from coforobo_h2.assembly import mount_eyes  # noqa: F401 - re-exported for compatibility
-from coforobo_h2.stereo import (  # noqa: F401 - re-exported for compatibility
-    COLS, EYES, FOCAL, PRINCIPAL, ROWS, StereoPair, capture, on_plane, project)
 
 MAT_Z = 1.039
 RIM_Z = MAT_Z + .0395
 SLEEVE_Z = MAT_Z + .034
 
 
-def rim(gray, origin, rotation):
+def rim(gray: np.ndarray, origin: np.ndarray, rotation: np.ndarray) -> np.ndarray:
     # A bright 58 mm insert surrounded by a thin dark annulus. Fit the
     # annulus in table coordinates to avoid foreshortening and stem bias.
     mask = (gray > max(128., np.percentile(gray, 99.95) * .9)).astype(np.uint8)
@@ -33,7 +33,7 @@ def rim(gray, origin, rotation):
         light = gray[v, u].astype(float)
         light /= np.percentile(light, 97)
 
-        def residual(center):
+        def residual(center: np.ndarray) -> np.ndarray:
             radii = np.linalg.norm(xy - center, axis=-1)
             band = np.exp(-.5 * ((radii - .031) / .0019)**2)
             weight = np.clip((.036 - radii) / .002, 0, 1)
@@ -48,7 +48,7 @@ def rim(gray, origin, rotation):
     return candidates[0]
 
 
-def handle_angle(pair, gray, center):
+def handle_angle(pair: StereoPair, gray: np.ndarray, center: np.ndarray) -> float:
     # Score the sleeve's two dark edges and brighter central ridge jointly.
     # Project hypotheses into each view instead of measuring an image angle.
     degrees = np.arange(20., 70., .125)
@@ -72,7 +72,7 @@ def handle_angle(pair, gray, center):
     return degrees[best]
 
 
-def estimate(pair):
+def estimate(pair: StereoPair) -> np.ndarray:
     if pair.rgb.shape != (2, ROWS, COLS, 3) or pair.rgb.dtype != np.uint8:
         raise ValueError("Expected a rectified stereo pair of RGB8 images")
     if pair.origins.shape != (2, 3) or pair.rotations.shape != (2, 3, 3):
@@ -80,7 +80,8 @@ def estimate(pair):
     if not np.allclose(pair.rotations[0], pair.rotations[1], atol=1e-5):
         raise ValueError("Images must be rectified")
     gray = pair.rgb.mean(axis=-1, dtype=np.float32)
-    centers = np.array([rim(*eye) for eye in zip(gray, pair.origins, pair.rotations)])
+    centers = np.array([rim(np.asarray(g), np.asarray(o), np.asarray(r))
+                        for g, o, r in zip(gray, pair.origins, pair.rotations)])
     pixels = np.array([project(np.r_[c, RIM_Z], o, r)
                        for c, o, r in zip(centers, pair.origins, pair.rotations)])
     # Stereo range must agree with the known mat surface. The two ray/plane
@@ -96,7 +97,7 @@ def estimate(pair):
     return np.r_[center, handle_angle(pair, gray, center)]
 
 
-def preview(pair, pose):
+def preview(pair: StereoPair, pose: np.ndarray) -> np.ndarray:
     """Both complete frames plus a marked detail crop from each eye."""
     angle = np.deg2rad(pose[2])
     axis = np.array([np.cos(angle), np.sin(angle)])

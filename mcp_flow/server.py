@@ -1,9 +1,9 @@
 """Local stdio MCP. Calls are serialized on the event-loop thread that owns the GL context."""
 import json
 import os
-from pathlib import Path
 import secrets
 import time
+from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
@@ -15,7 +15,8 @@ import numpy as np
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import CallToolResult, TextContent
 
-from coforobo.world.robot import OUT
+from coforobo.paths import OUT
+
 from .compute import calculate
 from .episode import Episode
 from .views import View
@@ -105,14 +106,19 @@ class Lab:
                 raise ValueError('Calculation budget exhausted for this episode')
             e.computations_left -= 1
             info, _, rgb = e.observation()
-            return dict(stdout=calculate(args['code'], info, rgb)), []
+            depth, valid = e.depth_arrays()
+            return dict(stdout=calculate(args['code'], info, rgb, depth, valid)), []
         if tool == 'review':
             tick = args['tick']
             path = e.folder/'frames'/f'{tick:06d}.npz'
             if not path.is_file():
                 raise ValueError('Use a recorded tick: multiples of 100 or action boundaries.')
             with np.load(path) as frame:
-                return dict(review_tick=tick), [np.hstack(frame['rgb'])]
+                images = [np.hstack(frame['rgb'])]
+                if 'depth_m' in frame and 'depth_valid' in frame:
+                    from .depth import visualize
+                    images.append(visualize(frame['depth_m'], frame['depth_valid']))
+                return dict(review_tick=tick, has_depth=len(images) > 1), images
         if tool not in ('act', 'preview'):
             raise ValueError('Unknown tool')
         block = e.hand.plan(args['kind'], args['duration_ms'], args['values'])
@@ -152,7 +158,7 @@ def make_server(lab):
                      distance_mm: float | None = None, lookat_mm: list[float] | None = None,
                      axes: bool = True) -> CallToolResult:
         """Set persistent view without moving. collage (default): A top XY, B overview, C side Z, D fingers.
-        stereo: raw head pair. To orbit, choose top, oblique or side. Azimuth -360..360
+        stereo: raw head pair. depth: metric stereo depth colormap (black invalid). To orbit, choose top, oblique or side. Azimuth -360..360
         (0 looks along +X, 90 along +Y), elevation -90 overhead to 0 horizontal, range 160..1600 mm,
         aim [x,y,z] mm. Mat rulers: 10 mm ticks, absolute station labels. axes=false hides them."""
         return lab.call('camera', dict(view=view, azimuth_deg=azimuth_deg, elevation_deg=elevation_deg,
@@ -161,15 +167,15 @@ def make_server(lab):
     @mcp.tool()
     async def compute(state: str, code: str) -> CallToolResult:
         """Run short Python on the current view, no simulation access. Use print (4 KiB). np, cv2, math,
-        scipy (import), rgb (raw uint8 HWC), obs (observation dict). Collage: tiles['top'], tiles['overview'],
-        tiles['side'], tiles['end']. Ps[i] maps station mm into that tile (or stereo eye), P=Ps[0].
+        scipy (import), rgb (raw uint8 HWC), depth (float32 metres, NaN invalid), valid (bool mask), obs (dict).
+        Collage: tiles['top'], tiles['overview'], tiles['side'], tiles['end']. Ps[i] maps station mm into that tile (or stereo eye), P=Ps[0].
         q=Ps[i]@[x,y,z,1]; uv=q[:2]/q[2].
         Stateless, no network. Six calls/episode, one thread, 3 CPU seconds and 1 GiB per call."""
         return lab.call('compute', dict(state=state, code=code))
 
     @mcp.tool()
     async def review(tick: int) -> CallToolResult:
-        """Review stereo from current episode at a previous tick (ms, every 100 or action end). Does not rewind physics."""
+        """Review stereo (and depth map when available) at a previous tick (ms, every 100 or action end). Does not rewind physics."""
         return lab.call('review', dict(tick=tick))
 
     @mcp.tool()

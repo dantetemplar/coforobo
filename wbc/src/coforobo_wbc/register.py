@@ -3,7 +3,6 @@ from dataclasses import dataclass, fields, replace
 from functools import lru_cache
 
 import mujoco as mj
-import torch
 from coforobo_h2 import model as h2_model
 from coforobo_h2 import params as h2
 from mjlab.actuator.xml_actuator import XmlActuatorCfg
@@ -14,7 +13,7 @@ from mjlab.managers.observation_manager import ObservationTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
-from wbc_mjlab.env.mdp.commands import MotionCommand, MotionCommandCfg
+from wbc_mjlab.env.mdp.commands import MotionCommandCfg
 from wbc_mjlab.env.wbc_env_cfg import make_base_wbc_env_cfg
 from wbc_mjlab.extension import WbcRobotSpec, register_wbc_extension
 from wbc_mjlab.motion.robot_assets import RobotMotionSpec
@@ -23,9 +22,11 @@ from wbc_mjlab.robots.g1.rl_cfg import g1_wbc_rl_cfg
 from wbc_mjlab.tasks.config import WbcTaskConfig
 
 from . import (
+    ACTION_SCALE,
     CLIP,
     FPS,
     HOLDER_XML,
+    IMU_SENSOR,
     PICK_CLIP,
     PICK_ID,
     PICK_TASK,
@@ -36,7 +37,6 @@ from . import (
     STATION_XML,
     TASK,
 )
-from .library import offset
 from .task import DoseCycle, coffee_state, end_of_clip, grip_loads
 
 FEET = h2.FOOT_BODY_NAMES
@@ -98,27 +98,12 @@ def reset_scene(env, env_ids):
     reset_scene_to_default(env, env_ids)
 
 
-class CoffeeMotion(MotionCommand):
-    def __init__(self, cfg, env):
-        super().__init__(cfg, env)
-        body = env.sim.mj_model.body("station/grinder")
-        self.grinder = body.id
-        self.locations = torch.tensor([offset(n) for n in self.motion.segment_names],
-                                      device=env.device, dtype=torch.float32)
-        self.locations += torch.as_tensor(body.pos[:2].copy(), device=env.device)
-
-    def _resample_command(self, env_ids):
-        super()._resample_command(env_ids)
-        # Pair the physical grinder with the sampled demonstration, including
-        # in partial resets. Never shift the mat, button travel or robot origin.
-        positions = self._env.sim.model.body_pos
-        positions[env_ids, self.grinder, :2] = self.locations[self.trajectory_ids[env_ids]]
-
-
 @dataclass(kw_only=True)
 class CoffeeMotionCfg(MotionCommandCfg):
     def build(self, env):
-        return CoffeeMotion(self, env)
+        from .compat import make_grinder_aligned_motion
+
+        return make_grinder_aligned_motion(self, env)
 
 
 def make_env(*, play=False, task_id=TASK):
@@ -171,13 +156,13 @@ def make_env(*, play=False, task_id=TASK):
         cfg.rewards.pop(key)
     for group in ("actor", "critic"):
         terms = cfg.observations[group].terms
-        terms["base_ang_vel"].params["sensor_name"] = h2.IMU_SENSOR
+        terms["base_ang_vel"].params["sensor_name"] = IMU_SENSOR
     # Privileged sensor measurements belong in the critic. The actor keeps
     # the standard WBC observation layout for ONNX + tracking-params export.
     cfg.observations["critic"].terms["coffee"] = ObservationTermCfg(func=coffee_state)
     cfg.observations["actor"].enable_corruption = not play
     cfg.rewards["coffee_contact"] = RewardTermCfg(func=DoseCycle, weight=2.)
-    cfg.actions["joint_pos"].scale = h2.ACTION_SCALE
+    cfg.actions["joint_pos"].scale = ACTION_SCALE
     cfg.sim.nconmax, cfg.sim.njmax = 128, 512
     cfg.sim.mujoco.timestep = .002
     if pickup:

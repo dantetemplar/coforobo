@@ -1,9 +1,9 @@
 """Run from the root with the teacher extra and prepared H2 assets."""
 import json
-from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import mujoco as mj
@@ -14,8 +14,8 @@ try:
 except ImportError:
     raise unittest.SkipTest('Needs uv sync --extra teacher')
 
-from .server import Lab, make_server
 from .replay import audit
+from .server import Lab, make_server
 
 
 class Teacher(unittest.TestCase):
@@ -133,6 +133,27 @@ class Teacher(unittest.TestCase):
             self.assertEqual(frame['rgb'].shape, (2, 448, 544, 3))
         self.assertEqual(self.call('observe')['camera']['azimuth_deg'], 130)
 
+    def test_depth_map_access(self):
+        e = self.episode
+        self.assertIn('depth', self.initial)
+        self.assertGreater(self.initial['depth']['valid_fraction'], .2)
+        self.assertEqual(self.initial['depth_units'], 'm')
+        info = self.call('camera', view='depth')
+        self.assertEqual(info['camera']['view'], 'depth')
+        self.assertEqual(info['camera']['P_mm'], [])
+        _, visible, raw = e.observation()
+        self.assertEqual(raw.shape, (448, 544, 3))
+        np.testing.assert_array_equal(visible, raw)
+        with np.load(e.folder/'frames/000000.npz') as frame:
+            self.assertEqual(frame['depth_m'].shape, (448, 544))
+            self.assertEqual(frame['depth_valid'].dtype, bool)
+            self.assertGreater(frame['depth_valid'].mean(), .2)
+        self.call('camera', view='collage')
+        self.call('act', kind='hold', duration_ms=100, values=[], stop_n=None)
+        reply = self.lab.call('review', dict(tick=0))
+        self.assertFalse(reply.isError)
+        self.assertEqual([part.type for part in reply.content], ['text', 'image', 'image'])
+
     @unittest.skipUnless(shutil.which('bwrap') and shutil.which('prlimit'), 'Linux bubblewrap required')
     def test_isolated_compute(self):
         code = '''import os
@@ -140,6 +161,8 @@ from scipy.spatial.transform import Rotation
 assert not os.path.exists('/home') and not os.path.exists('/proc')
 assert 'HOME' not in os.environ
 assert np.array_equal(tiles['end'], rgb[400:, 560:]) and np.array_equal(Ps[0], P)
+assert depth.shape == (448, 544) and depth.dtype == np.float32
+assert valid.shape == (448, 544) and valid.dtype == bool and 0 < valid.mean() < 1
 print(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).shape, Ps.shape, obs['object_pose']['position_mm'])'''
         self.episode.computations_left = 2
         response = self.call('compute', code=code)

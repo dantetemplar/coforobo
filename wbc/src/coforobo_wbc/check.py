@@ -11,6 +11,18 @@ from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
 from . import CLIP, FPS, OUT, TASK
 from .baseline import Baseline
 from .clone import Clone
+from .compat import (
+    action_dim,
+    action_scale,
+    action_target_names,
+    motion_command,
+    motion_time_steps,
+    reward_term,
+    sim_model,
+    sim_qpos,
+    step_dt,
+    tracked_joint_pos,
+)
 from .library import directory, offset
 from .task import readings
 
@@ -33,29 +45,29 @@ def evaluate(env, clip, cycle, steps, clone=False, name="grind", checkpoint=None
     actual = (target - env.scene.env_origins[0]).cpu().numpy()
     xy = np.array(offset(name))
     np.testing.assert_allclose(actual[:2], np.array([.416, .265]) + xy, atol=1e-6)
-    command = env.command_manager.get_term("motion")
+    command = motion_command(env)
     np.testing.assert_array_equal(robot.joint_names, clip["joint_names"])
     np.testing.assert_array_equal(robot.body_names, clip["body_names"])
-    np.testing.assert_array_equal(env.action_manager.get_term("joint_pos").target_names, robot.joint_names)
-    np.testing.assert_allclose(env.step_dt, 1 / FPS)
+    np.testing.assert_array_equal(action_target_names(env), robot.joint_names)
+    np.testing.assert_allclose(step_dt(env), 1 / FPS)
     print({k: tuple(x.shape) for k, x in obs.items()}, flush=True)
-    actions = torch.zeros((1, env.action_manager.total_action_dim), device=env.device)
+    actions = torch.zeros((1, action_dim(env)), device=env.device)
     if cycle:
-        monitor = env.reward_manager.get_term_cfg("coffee_contact").func
+        monitor = reward_term(env)
         if policy is None:
-            controller = (Clone if clone else Baseline)(env.sim.mj_model, clip)
+            controller = (Clone if clone else Baseline)(sim_model(env), clip)
         steps = len(clip["joint_pos"]) - 1
     basket = robot.body_names.index("basket")
     log = []
     for i in range(steps):
-        if command.time_steps.item() != i:
+        if motion_time_steps(command).item() != i:
             raise RuntimeError(f"Reference discontinuity at step {i}")
         if policy is not None:
             actions = policy(obs)
         elif cycle:
-            setpoint = controller.targets(env.sim.data.qpos[0].cpu().numpy(), i)
+            setpoint = controller.targets(sim_qpos(env)[0].cpu().numpy(), i)
             desired = torch.as_tensor(setpoint, device=env.device, dtype=torch.float32)
-            actions = (desired - command.tracked_joint_pos) / env.cfg.actions["joint_pos"].scale
+            actions = (desired - tracked_joint_pos(command)) / action_scale(env)
         obs, reward, terminated, truncated, _ = env.step(actions)
         if not (torch.isfinite(reward).all() and all(torch.isfinite(x).all() for x in obs.values())):
             raise RuntimeError(f"Non-finite result at step {i}")
@@ -68,7 +80,7 @@ def evaluate(env, clip, cycle, steps, clone=False, name="grind", checkpoint=None
             if i % FPS == 0:
                 print(f"{i / FPS:4.1f}s | {clip['phase'][i]:10} | fork {fork:5.2f} N | "
                       f"stroke {1000 * travel:5.2f} mm | dose {fill:.0%}", flush=True)
-            log.append((xyz, travel, fork, pad, fill, env.sim.data.qpos[0].cpu().numpy().copy(),
+            log.append((xyz, travel, fork, pad, fill, sim_qpos(env)[0].cpu().numpy().copy(),
                         actions[0].cpu().numpy().copy()))
     print(f"{TASK}: {steps} steps, {actions.shape[-1]} actions, last reward={reward.item():.4f}")
     if cycle:
@@ -85,7 +97,7 @@ def evaluate(env, clip, cycle, steps, clone=False, name="grind", checkpoint=None
         np.savez_compressed(dest, qpos=qpos, actions=actions, basket_xyz=xyz,
                             clip=name, controller=stem, grinder_xy=xy,
                             travel=stroke, fork_n=fork, pad_n=pad, phase=clip["phase"][:steps],
-                            dt=env.step_dt, dose=dose)
+                            dt=step_dt(env), dose=dose)
 
 
 def main():

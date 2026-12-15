@@ -5,19 +5,21 @@ from pathlib import Path
 
 import mujoco as mj
 import numpy as np
+from coforobo_h2 import drives
 
-from experiments.common.controller import Controller
-from experiments.common.demo import reset_scene
-from experiments.common.dex3 import Dex3Skin
-from experiments.common.fusion import WEIGHTS
-from experiments.common.grinder_fork import VERSION as FORK
-from experiments.common.proprio import JOINTS, SensorBus
-from experiments.common.station import StationCycle
-from coforobo.world.grind import CycleError
+from coforobo.control.controller import Controller
+from coforobo.control.dex3 import Dex3Skin
+from coforobo.control.fusion import WEIGHTS
+from coforobo.control.proprio import JOINTS, SensorBus
+from coforobo.env.demo import reset_scene
+from coforobo.env.station import StationCycle
 from coforobo.perception.head_camera import COLS, ROWS, capture
-from coforobo.world.pickup import SCENE
-from coforobo.world.pickup_bc import place
-from . import tamper
+from coforobo.policy.pickup_bc import place
+from coforobo.scene.grind import CycleError
+from coforobo.scene.grinder_fork import VERSION as FORK
+from coforobo.scene.pickup import SCENE
+
+from . import depth, tamper
 from .hand import Hand, contact_n
 from .portafilter import SOURCE, VERSION, scene
 from .views import InspectionCamera, object_pose
@@ -55,9 +57,14 @@ class Episode:
         self.tick = self.held = self.best = 0
         self.failure = self.result = None
         self.model = model = scene(fork=FORK)
+        legacy_kp = model.actuator_gainprm[:, 0].copy()
+        legacy_kd = -model.actuator_biasprm[:, 2].copy()
+        drives.apply(model)
         pose = reset_scene(seed)
         place(model, pose[:3])
         controller = Controller()
+        drives.sync_servo(model, controller.servo)
+        controller.servo.enable_teacher_feedforward(legacy_kp, legacy_kd)
         self.hand = Hand(controller.state.model)
         initial = model.qpos0.copy()
         initial[:52] = self.hand.target
@@ -69,13 +76,16 @@ class Episode:
         self.camera = mj.MjData(model)  # forward() must not perturb the solver or sensor latches
         self.renderer = mj.Renderer(model, height=ROWS, width=COLS)
         self.frame_tick = -1
+        self.depth_m = np.full((ROWS, COLS), np.nan, dtype='f')
+        self.depth_valid = np.zeros((ROWS, COLS), dtype=bool)
         self.camera.qpos[:] = initial
         mj.mj_forward(model, self.camera)
         self.view = InspectionCamera(model, self.camera)
         self.computations_left = 6
         (folder/'frames').mkdir(parents=True, exist_ok=False)
         save_json(folder/'initial.json', dict(seed=seed, scene=pose.tolist(), qpos=initial.tolist(), portafilter=VERSION,
-                  tamper=tamper.VERSION, fork=FORK, teacher_inputs=['external_camera', 'object_pose'],
+                  tamper=tamper.VERSION, fork=FORK, drives='unitree_rl_lab/teacher_ff',
+                  teacher_inputs=['external_camera', 'object_pose', 'stereo_depth'],
                   mujoco=mj.__version__, sensor_order=JOINTS, dt=.001, camera_period_ms=100,
                   actuator_order=[model.actuator(i).name for i in range(model.nu)],
                   sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
@@ -88,20 +98,24 @@ class Episode:
             d.qvel[:] = self.cycle.data.qvel
             mj.mj_forward(self.model, d)
             self.pair = capture(self.renderer, d)
+            self.depth_m, self.depth_valid = depth.estimate(self.pair)
             np.savez_compressed(self.folder/'frames'/f'{self.tick:06d}.npz', rgb=self.pair.rgb,
-                                origins=self.pair.origins, rotations=self.pair.rotations)
+                                origins=self.pair.origins, rotations=self.pair.rotations,
+                                depth_m=self.depth_m, depth_valid=self.depth_valid)
             self.frame_tick = self.tick
         return self.pair
 
     def observation(self, preview_mm=None):
         pair = self.frame()
-        raw, visible, camera = self.view.render(self.camera, pair, preview_mm, tick=self.tick)
+        raw, visible, camera = self.view.render(self.camera, pair, preview_mm, tick=self.tick,
+                                                depth=self.depth_m, valid=self.depth_valid)
         packet = self.cycle.bus.read(self.camera.sensordata)
         q = self.hand.target.copy()
         estimator = self.cycle.controller.state
         q[estimator.joints] = packet.q[estimator.order]
         tcp, _ = self.hand.fk(q)
-        info = dict(camera=camera, object_pose=object_pose(self.model, self.camera),
+        info = dict(camera=camera, depth=depth.stats(self.depth_m, self.depth_valid),
+                    depth_units='m', object_pose=object_pose(self.model, self.camera),
                     target_mm=(self.hand.tcp*1000).round(2).tolist(),
                     encoder_tcp_nominal_base_mm=(tcp*1000).round(2).tolist(),
                     finger_rad=q[self.hand.fingers].round(4).tolist(),
@@ -113,6 +127,10 @@ class Episode:
     def observe(self):
         info, visible, _ = self.observation()
         return info, [visible]
+
+    def depth_arrays(self):
+        self.frame()
+        return self.depth_m, self.depth_valid
 
     def preview(self, block):
         xyz, rot = self.hand.fk(block[-1])
@@ -133,6 +151,7 @@ class Episode:
         target = self.model.qpos0.copy()
         peaks = np.zeros(4)
         reason = 'completed'
+        tau_ff = []
         try:
             for q in block:
                 if self.tick % 100 == 0:
@@ -145,6 +164,7 @@ class Episode:
                     if not str(error).startswith('Unexpected contact'):
                         raise
                     problem = 'Unexpected contact'
+                tau_ff.append(cycle.controller.tau_ff.copy())
                 self.hand.target = q.copy()
                 self.tick += 1
                 cycle.bus.latch(data.sensordata, cycle.skin.sample(data))
@@ -169,6 +189,7 @@ class Episode:
             if self.tick-start > len(applied):
                 applied.append(data.ctrl.copy())
             np.savez_compressed(path/'world.npz', **cycle.trace, applied=applied,
+                                tau_ff=np.asarray(tau_ff) if tau_ff else np.zeros((0, 0)),
                                 end_qpos=data.qpos, end_qvel=data.qvel, end_touch=cycle.bus.last_touch,
                                 start_tick=start, end_tick=self.tick)
             cycle.trace.clear()

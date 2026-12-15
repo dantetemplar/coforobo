@@ -36,6 +36,8 @@ class Drives(unittest.TestCase):
                 ('left_wrist_yaw_joint', 20., 1., 25.),
                 ('head_pitch_joint', 30., 1., 50.)):
             p = drives.params(name)
+            self.assertIsNotNone(p)
+            assert p is not None
             self.assertEqual((p['kp'], p['kd'], p['effort']), (kp, kd, effort))
             self.assertEqual(p['source'], 'unitree_rl_lab isaaclab3.0 UNITREE_H2_CFG')
         self.assertIsNone(drives.params('left_hand_thumb_0_joint'))
@@ -109,10 +111,23 @@ class Assembly(unittest.TestCase):
                   if b.get('name', '').endswith('_hand_mount')]
         self.assertEqual(mounts, [f'{s}_hand_mount' for s in params.HAND_SIDES])
         hand_meshes = [m.get('file') for m in root.findall('asset/mesh')
-                       if '_hand_' in m.get('file')]
+                       if '_hand_' in (m.get('file') or '')]
         self.assertEqual(len(hand_meshes), 16)
-        self.assertEqual(len(root.find('actuator')), 45)
-        self.assertEqual(root.find('option').get('integrator'), 'implicitfast')
+        actuator = root.find('actuator')
+        option = root.find('option')
+        assert actuator is not None and option is not None
+        self.assertEqual(len(actuator), 45)
+        self.assertEqual(option.get('integrator'), 'implicitfast')
+
+    def test_assembly_writes_official_body_gains(self):
+        root = assembly.h2_model().getroot()
+        for joint, kp, kd in (('left_hip_pitch_joint', '200.0', '4.0'),
+                              ('waist_pitch_joint', '150.0', '3.0'),
+                              ('left_shoulder_pitch_joint', '40.0', '2.0')):
+            actuator = root.find(f"actuator/position[@joint='{joint}']")
+            assert actuator is not None
+            self.assertEqual(actuator.get('kp'), kp)
+            self.assertEqual(actuator.get('kv'), kd)
 
     def test_bundled_model_loads_with_drives(self):
         m = model.load()
