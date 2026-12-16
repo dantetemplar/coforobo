@@ -27,14 +27,15 @@ ROOT = Path('out/contact_rl/bare_01')
 OUT = Path('out/mjlab/windows')
 
 
-def source(case, radius_mm=0., thumb_only=False, capsules=False, middle=False):
+def source(case, radius_mm=0., thumb_only=False, capsules=False, middle=False, *, prefix_only=False):
     start, end = ROOT/f'turn{case}_official', ROOT/f'finish{case}y65'
     info = json.loads((start/'initial.json').read_text())
     link = json.loads((end/'source.json').read_text())
     if link['world']!=digest(start/'world.npz') or not info['teacher_ff']:
         raise ValueError('Expected matching official feed-forward source and continuation')
     with np.load(start/'world.npz') as a, np.load(end/'world.npz') as b:
-        commands, poses, controls = [np.concatenate((a[k],b[k])) for k in ('nominal','qpos','ctrl')]
+        commands, poses, controls = [a[k] if prefix_only else np.concatenate((a[k],b[k]))
+                                     for k in ('nominal','qpos','ctrl')]
     c,goal = build_source(info,radius_mm,thumb_only,capsules,middle)
     return c,goal,commands,poses,controls,info
 
@@ -56,10 +57,10 @@ def build_source(info,radius_mm,thumb_only,capsules, middle=False):
 
 
 def continuous(case, radius_mm, thumb_only, capsules, preload_mm=0., middle=False, dose_only=False, balance_n=6.,
-               slow_release=True):
-    c,goal,commands,_,_,_ = source(case,radius_mm,thumb_only,capsules,middle)
+               slow_release=True,live_finish=False):
+    c,goal,commands,_,_,_ = source(case,radius_mm,thumb_only,capsules,middle,prefix_only=live_finish)
     return run_feedback(c,goal,commands,case,radius_mm,thumb_only,capsules,preload_mm,middle,dose_only,
-                        balance_n,slow_release)
+                        balance_n,slow_release,live_finish=live_finish)
 
 
 def dose_metrics(c):
@@ -91,11 +92,13 @@ def dose_metrics(c):
 
 
 def run_feedback(c,goal,commands,case,radius_mm,thumb_only,capsules,preload_mm=0., middle=False,
-                 dose_only=False, balance_n=6., slow_release=True):
+                 dose_only=False, balance_n=6., slow_release=True, *, live_finish=False):
     from time import monotonic
 
     from coforobo.audit.bare_score import evaluate
     from coforobo.scene.grind import CycleError
+    if live_finish and dose_only:
+        raise ValueError('Live finish requires a full cycle')
     if preload_mm:
         from coforobo.control.seat_support import SeatSupport
         c.controller.seat_support = SeatSupport(preload_mm,balance_n,slow_release=slow_release)
@@ -112,6 +115,23 @@ def run_feedback(c,goal,commands,case,radius_mm,thumb_only,capsules,preload_mm=0
             break
         if t%1000==0:
             print('continuous',t,round(monotonic()-started,2),flush=True)
+    stages = {}
+    if live_finish and not failure:
+        # Privileged teacher only: the archived press commands were closed over
+        # the native object poses and loads, not the current Warp trajectory.
+        from coforobo.teacher.bare_finish_teacher import Continuation
+        teacher = Continuation(c)
+        stages = teacher.stages
+        try:
+            teacher.pickup(incline=teacher.last[21],yaw_end=65.)
+            teacher.press()
+            teacher.put_back()
+        except (ValueError,RuntimeError,FloatingPointError) as exc:
+            failure = str(exc)
+    rim = None
+    if failure and 'tamper_base' in failure and 'rim' in failure:
+        from coforobo.scripts.tamper_clearance import rim_report
+        rim = rim_report(c.model,c.data)
     failed_contacts = contact_diagnostics(c) if failure=='Lost grasp or dropped tool' else []
     interfaces = station_diagnostics(c) if failure in (
         'Interrupted dose','Button overload','Button pressed without seated basket') else []
@@ -123,14 +143,16 @@ def run_feedback(c,goal,commands,case,radius_mm,thumb_only,capsules,preload_mm=0
     tail['max_joint_speed'] = [float(abs(v[c.vel]).max()) for v in c.trace['qvel'][-10:]]
     return dict(case=case,radius_mm=radius_mm,thumb_only=thumb_only,capsules=capsules,engine=c.physics.name,
                 failed_contacts=failed_contacts,fork_gaps_um=fork_gaps,physics=c.physics.provenance(),
-                failure_tail=tail if failure else None,station_contacts=interfaces,
+                failure_tail=tail if failure else None,station_contacts=interfaces,rim=rim,
+                live_finish=live_finish,finish_stages=stages,archive_commands=len(commands),
                 dose_diagnostics=dose_metrics(c),preload_mm=preload_mm,middle=middle,balance_n=balance_n if preload_mm else None,
                 scope='dose' if dose_only else 'cycle',dose_complete=bool(c.dose==1. and not c.coffee_fault),
                 slow_release=slow_release if preload_mm else None,
                 return_tick=c.return_tick,
                 peak_preload_mm=1000*c.controller.seat_support.peak if preload_mm else 0.,
                 seconds=monotonic()-started,
-                ticks=t+1,total=len(commands),stop=failure,dose=c.dose,returned=bool(c.returned),
+                ticks=len(c.controller.history) if live_finish else t+1,total=None if live_finish else len(commands),
+                stop=failure,dose=c.dose,returned=bool(c.returned),
                 report=evaluate(c,failure))
 
 
@@ -348,6 +370,7 @@ def main():
     parser.add_argument('--case',type=int,choices=(2,3),default=2)
     parser.add_argument('--pad-radius',type=float,default=0.)
     parser.add_argument('--dose-only',action='store_true',help='Stop at first full dose, not a cycle acceptance test')
+    parser.add_argument('--live-finish',action='store_true',help='Replan the privileged teacher after landing')
     parser.add_argument('--preload-mm',type=float,default=0.)
     parser.add_argument('--fast-release',action='store_true',help='Use the initial symmetric filter for comparison')
     parser.add_argument('--balance-n',type=float,default=6.,help='Middle minus index load target, 4 to 6 N')
@@ -363,6 +386,8 @@ def main():
         parser.error('--fast-release requires --preload-mm')
     if args.balance_n!=6. and (not args.preload_mm or not 4.<=args.balance_n<=6.):
         parser.error('Specify --preload-mm and a balance setpoint in [4, 6] N')
+    if args.live_finish and (not args.continuous or args.dose_only):
+        parser.error('--live-finish requires --continuous without --dose-only')
     if args.dose_only and not args.continuous:
         parser.error('--dose-only requires --continuous')
     if args.preload_mm and (not args.continuous or not 0<args.preload_mm<=.6):
@@ -394,10 +419,10 @@ def main():
         device = 'cpu' if args.continuous and backend()=='native' else device_name().replace(':','')
         args.output = OUT.parent/f'windows41_{device}{suffix}.json'
     if args.continuous:
-        prefix = 'dose_' if args.dose_only else 'continuous_'
+        prefix = 'live_' if args.live_finish else ('dose_' if args.dose_only else 'continuous_')
         path = args.output.with_name(prefix+backend()+'_'+args.output.name)
         report = continuous(args.case,args.pad_radius,args.thumb_only,args.capsules,args.preload_mm,
-                            args.middle,args.dose_only,args.balance_n,not args.fast_release)
+                            args.middle,args.dose_only,args.balance_n,not args.fast_release,args.live_finish)
         path.parent.mkdir(exist_ok=True,parents=True)
         path.write_text(json.dumps(report,indent=2,allow_nan=False))
         print(report,flush=True)

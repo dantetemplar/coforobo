@@ -15,6 +15,56 @@ from coforobo.env.press_cell import Station
 from coforobo.policy.pickup_bc import park
 
 
+class RimChecks(unittest.TestCase):
+    def test_signed_gaps_and_rigid_transforms(self):
+        from coforobo.scripts.tamper_clearance import clearance
+        half = np.array([.00275,.004257,.00975])
+        for rotation in (Rotation.identity(),Rotation.from_rotvec([.2,-.4,.15])):
+            def pose(x,z):
+                return np.r_[rotation.apply([x,0.,z])+[.4,.1,1.],rotation.as_quat(scalar_first=True)]
+            box = pose(.03225,-.01125)
+            above = clearance(pose(.0008,.005),box,.029,.006,half)
+            self.assertFalse(above['overlap'])
+            self.assertAlmostEqual(above['axial_um'],500.)
+            for x,gap in [(.0002,300.),(.0008,-300.)]:
+                result = clearance(pose(x,.003),box,.029,.006,half)
+                self.assertAlmostEqual(result['radial_um'],gap)
+                self.assertEqual(result['overlap'],gap<0.)
+
+    def test_turn3_tilted_rim_graze(self):
+        from coforobo.scripts.tamper_clearance import clearance
+        # First rejected pre-integration pose in the guarded command replay.
+        foot = np.array([.41557878255844116,.051115091890096664,1.0694599151611328,
+                         .9389739036560059,-.0013936276081949472,-.0019253535429015756,.34398025274276733])
+        rim = np.array([.4205317199230194,.08242931216955185,1.0536826848983765,
+                        .7635676264762878,.00010788835788844153,.002285085152834654,.645723819732666])
+        half = np.array([.00275,.004257,.00975])
+        contact = clearance(foot,rim,.029,.006,half)
+        self.assertTrue(contact['overlap'])
+        self.assertAlmostEqual(contact['radial_um'],-7.26,delta=.1)
+        foot[2] += .0001
+        self.assertFalse(clearance(foot,rim,.029,.006,half)['overlap'])
+
+    def test_probe_matches_cylinder_box_contact(self):
+        from coforobo.scripts.tamper_clearance import rim_report
+        m = mj.MjModel.from_xml_string('''<mujoco><worldbody>
+          <body name="basket"><geom type="box" name="rim" pos=".03225 0 -.01125" size=".00275 .004257 .00975"/></body>
+          <body name="tamper"><freejoint/><geom type="cylinder" name="tamper_base" pos="0 0 .006" size=".029 .006"/></body>
+          </worldbody></mujoco>''')
+        d = mj.MjData(m)
+        for x in (.0002,.0008):
+            d.qpos[:3] = [x,0.,-.003]
+            mj.mj_forward(m,d)
+            q = d.qpos.copy()
+            report = rim_report(m,d)
+            np.testing.assert_array_equal(q,d.qpos)
+            self.assertAlmostEqual(report['offset_mm'],x*1000.)
+            segment, = report['segments']
+            self.assertEqual(segment['overlap'],bool(d.ncon))
+            self.assertEqual(segment['overlap'],segment['native_um']<0)
+            self.assertEqual(len(segment['contacts']),d.ncon)
+
+
 class BareChecks(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

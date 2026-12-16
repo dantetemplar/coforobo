@@ -266,6 +266,30 @@ fixes the separate CUDA overload. The L4 windows and CUDA continuous runs
 above used best, not guarded. The ordinary stock path is unchanged. Use distinct output paths for all
 archived experiments, including when switching device or kernel.
 
+## Guarded feedback and tamper clearance
+
+On GTX 1650 with the original meshes and 0.6 mm tactile support, both stock
+command archives reached a complete dose and returned the tool. They hit rim_9
+on steps 46,726 and 46,733. Offsets in basket coordinates were 0.747 and
+0.601 mm (archive: 0.173 and 0.170 mm), exceeding the model's nominal radial
+clearance of 0.500 mm. At the same pre-integration poses MJWarp reported
+−4.87 and −2.00 µm; native mj_geomDistance gave −5.60 and −2.03 µm. An
+independent finite cylinder / clipped box check also showed overlap in both
+cases. It does not interpret a projected gap as the 3-D penetration depth.
+
+The press portion of the archived trajectory was produced using pose and
+force feedback from a different run. `--live-finish` instead consumes the
+archived nominal commands only through the supported landing, then calls
+the existing privileged Continuation teacher on the current cell without any
+state reset. Both trials reached a pressure plateau without touching the rim.
+Turn2 lost finger grip on release (step 48,728). Turn3 completed 59,611 ticks
+with peak 50.66 N and max offset 0.237 mm but failed the bottom support / grip
+gate. Neither was admitted as training data. This is not a student policy.
+
+```sh
+PYTHONPATH=out/mjlab/epa/epa_guarded:. make mjlab-continuous CASE=2 OPTIONS="--preload-mm 0.6 --balance-n 6 --live-finish --output out/mjlab/epa/new_turn2.json"
+```
+
 ## Reproduction
 
 Run from the repo root, after recording the original 4.1 windows for Turn2/3

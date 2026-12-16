@@ -78,7 +78,7 @@ def windows(files,deterministic,suite,pad_radius,capsules,middle):
 
 @app.function(image=image,gpu='L4',cpu=2,memory=16384,timeout=1200,max_containers=1,
               volumes={'/warp-cache':kernels})
-def feedback(inputs,deterministic,pad_radius,capsules,preload_mm,middle,dose_only,balance_n,fast_release):
+def feedback(inputs,deterministic,pad_radius,capsules,preload_mm,middle,dose_only,balance_n,fast_release,live_finish):
     setup(deterministic)
     import io
 
@@ -91,7 +91,7 @@ def feedback(inputs,deterministic,pad_radius,capsules,preload_mm,middle,dose_onl
             commands = archive['commands']
         c,goal = build_source(info,pad_radius,False,capsules,middle)
         result = run_feedback(c,goal,commands,number,pad_radius,False,capsules,preload_mm,middle,dose_only,
-                              balance_n,not fast_release)
+                              balance_n,not fast_release,live_finish=live_finish)
         kernels.commit()
         yield str(number),result
 
@@ -99,7 +99,10 @@ def feedback(inputs,deterministic,pad_radius,capsules,preload_mm,middle,dose_onl
 @app.local_entrypoint()
 def main(worlds: str='16,32,64,128,256',ticks: int=100,output: str='',action: str='batch',
          deterministic: bool=False,pad_radius: float=0.,case: int=2,capsules: bool=False,preload_mm: float=0.,
-         middle: bool=False,dose_only: bool=False,balance_n: float=6.,fast_release: bool=False):
+         middle: bool=False,dose_only: bool=False,balance_n: float=6.,fast_release: bool=False,
+         live_finish: bool=False):
+    if live_finish and (action!='continuous' or dose_only):
+        raise ValueError('Live teacher finish requires a full continuous run')
     if fast_release and not preload_mm:
         raise ValueError('Fast release requires preload')
     if dose_only and action!='continuous':
@@ -132,15 +135,16 @@ def main(worlds: str='16,32,64,128,256',ticks: int=100,output: str='',action: st
             for number in ((case,) if case else (2,3)):
                 blob = subprocess.check_output(['.venv/bin/python','-c',
                     'import sys,json,numpy as np; from coforobo.scripts.mjlab_windows import source; '
-                    '_,_,commands,_,_,info = source(int(sys.argv[1])); '
-                    'np.savez_compressed(sys.stdout.buffer,commands=commands,info=json.dumps(info))',str(number)])
+                    '_,_,commands,_,_,info = source(int(sys.argv[1]),prefix_only=sys.argv[2]=="1"); '
+                    'np.savez_compressed(sys.stdout.buffer,commands=commands,info=json.dumps(info))',
+                    str(number),str(int(live_finish))])
                 inputs.append((number,blob))
-            prefix = 'dose' if dose_only else 'continuous'
+            prefix = 'live' if live_finish else ('dose' if dose_only else 'continuous')
             target = Path(output or f'out/mjlab/{prefix}_mjlab_gpu{suffix}.json')
             target.parent.mkdir(parents=True,exist_ok=True)
             report = {}
             for name,row in feedback.remote_gen(inputs,deterministic,pad_radius,capsules,preload_mm,middle,
-                                                dose_only,balance_n,fast_release):
+                                                dose_only,balance_n,fast_release,live_finish):
                 report[name] = row
                 target.write_text(json.dumps(report,indent=2,allow_nan=False))
                 print(name,row,flush=True)
