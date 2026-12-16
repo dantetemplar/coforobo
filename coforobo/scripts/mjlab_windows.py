@@ -113,12 +113,15 @@ def run_feedback(c,goal,commands,case,radius_mm,thumb_only,capsules,preload_mm=0
         if t%1000==0:
             print('continuous',t,round(monotonic()-started,2),flush=True)
     failed_contacts = contact_diagnostics(c) if failure=='Lost grasp or dropped tool' else []
+    fork_gaps = {c.model.geom(i).name:1e6*mj.mj_geomDistance(c.model,c.data,c.base_id,i,.1,None)
+                 for i in sorted(c.rails)} if failure=='Interrupted dose' else {}
     # Keep the lead-up to a drop: the contact set on the final tick alone
     # cannot distinguish gradual unloading from a previous impact.
     tail = {k:np.asarray(c.trace[k][-10:]).tolist() for k in ('grip_n','base_n','fork_n','pad_n','basket_xyz')}
     tail['max_joint_speed'] = [float(abs(v[c.vel]).max()) for v in c.trace['qvel'][-10:]]
     return dict(case=case,radius_mm=radius_mm,thumb_only=thumb_only,capsules=capsules,engine=c.physics.name,
-                failed_contacts=failed_contacts,physics=c.physics.provenance(),failure_tail=tail if failure else None,
+                failed_contacts=failed_contacts,fork_gaps_um=fork_gaps,physics=c.physics.provenance(),
+                failure_tail=tail if failure else None,
                 dose_diagnostics=dose_metrics(c),preload_mm=preload_mm,middle=middle,balance_n=balance_n if preload_mm else None,
                 scope='dose' if dose_only else 'cycle',dose_complete=bool(c.dose==1. and not c.coffee_fault),
                 slow_release=slow_release if preload_mm else None,
@@ -209,13 +212,21 @@ def station(domain, radius_mm, thumb_only, capsules, middle=False):
     return replace(CapStation.from_record(domain),radius_mm=radius_mm,digits=digits,capsules=capsules)
 
 
-def replay(snap, engine, radius_mm=0., thumb_only=False, capsules=False, middle=False):
+class _ArchiveProbe42(SplitStep):
+    """Use 4.2 only for the isolated replay of already verified 4.1 inputs."""
+    def _create_simulation(self,m):
+        from coforobo.physics import simulation
+        return simulation(m,1,deterministic=self.deterministic,archive_probe_42=True)
+
+
+def replay(snap, engine, radius_mm=0., thumb_only=False, capsules=False, middle=False, *, observe=None,
+           archive_probe_42=False):
     cfg = station(json.loads(str(snap['domain'])),radius_mm,thumb_only,capsules,middle)
     m,bed = cfg.build()
     drives.apply(m)
     goal = snap['qpos'].copy()
     c = RecordedCell(cfg,m,bed,goal)
-    c.physics = SplitStep(engine)
+    c.physics = _ArchiveProbe42(engine) if archive_probe_42 else SplitStep(engine)
     c.data.qpos[:] = goal
     c.data.qvel[:] = snap['qvel']
     c.data.qacc_warmstart[:] = snap['warm']
@@ -246,18 +257,25 @@ def replay(snap, engine, radius_mm=0., thumb_only=False, capsules=False, middle=
             if used_mass != expected_mass:
                 raise RuntimeError(f'Stale body mass: {used_mass} != {expected_mass}')
         append(rows,c)
+        if observe is not None:
+            observe(c)
         if failure:
             break
     return {k:np.stack(v) for k,v in rows.items()},failure,contact_diagnostics(c) if failure else []
 
 
-def compare_window(snap, radius_mm=0., thumb_only=False, capsules=False, middle=False):
-    # Reject a bad restore before attributing any differences to the new engine.
-    ref, failure, _ = replay(snap,'native')
-    if failure:
-        raise ValueError(f'Native restore failed: {failure}')
-    for k,v in ref.items():
-        np.testing.assert_allclose(v,snap[k],rtol=0,atol=1e-8,err_msg=k)
+def compare_window(snap, radius_mm=0., thumb_only=False, capsules=False, middle=False, *, archive_probe_42=False):
+    if archive_probe_42:
+        if radius_mm or mj.__version__!='4.2.0':
+            raise ValueError('The 4.2 probe requires stock geometry and a separate 4.2 runtime')
+        # Do not silently substitute a new native trajectory for the archived ground truth.
+        ref = snap
+    else:
+        ref, failure, _ = replay(snap,'native')
+        if failure:
+            raise ValueError(f'Native restore failed: {failure}')
+        for k,v in ref.items():
+            np.testing.assert_allclose(v,snap[k],rtol=0,atol=1e-8,err_msg=k)
     candidate = None
     if radius_mm:
         archive = ref
@@ -268,7 +286,8 @@ def compare_window(snap, radius_mm=0., thumb_only=False, capsules=False, middle=
                          basket_mm=float(np.linalg.norm(ref['next_q'][:,53:56]-archive['next_q'][:n_ref,53:56],axis=1).max()*1000))
         if issue:
             return dict(start=int(snap['tick']),steps=0,passed=False,failure='native: '+issue,candidate=candidate)
-    actual, failure, contacts = replay(snap,'mjlab',radius_mm,thumb_only,capsules,middle)
+    actual, failure, contacts = replay(snap,'mjlab',radius_mm,thumb_only,capsules,middle,
+                                        archive_probe_42=archive_probe_42)
     n = len(actual['ctrl'])
     for k in ('ctrl','ff'):
         # The device stores float32; require identical commands at device precision.
@@ -284,6 +303,7 @@ def compare_window(snap, radius_mm=0., thumb_only=False, capsules=False, middle=
                     touch_peak_n=float(row['touch'][:n].max()))
     delta = error('next_q')
     return dict(start=int(snap['tick']),steps=n,failure=failure,failed_contacts=contacts,candidate=candidate,
+                physics=SplitStep('mjlab').provenance(),reference='archive-4.1' if archive_probe_42 else 'native',
                 passed=bool(n==LENGTH and failure is None),
                 payload_start_g=float(snap['payload'][0]*1000),
                 native=summary(ref),warp=summary(actual),
@@ -301,6 +321,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--record',action='store_true')
     mode.add_argument('--continuous',action='store_true')
+    mode.add_argument('--archive-probe-42',action='store_true',help='Use 4.2 with original archived 4.1 targets')
     parser.add_argument('--case',type=int,choices=(2,3),default=2)
     parser.add_argument('--pad-radius',type=float,default=0.)
     parser.add_argument('--dose-only',action='store_true',help='Stop at first full dose, not a cycle acceptance test')
@@ -313,6 +334,8 @@ def main():
     parser.add_argument('--phases',nargs='+',choices=WINDOWS,default=list(WINDOWS))
     parser.add_argument('--output',type=Path)
     args = parser.parse_args()
+    if args.archive_probe_42 and (args.output is None or args.pad_radius):
+        parser.error('4.2 comparison requires --output and original meshes')
     if args.fast_release and not args.preload_mm:
         parser.error('--fast-release requires --preload-mm')
     if args.balance_n!=6. and (not args.preload_mm or not 4.<=args.balance_n<=6.):
@@ -362,7 +385,8 @@ def main():
     report = {}
     for name in args.phases:
         with np.load(folder/(name+'.npz')) as file:
-            report[name] = compare_window(dict(file),args.pad_radius,args.thumb_only,args.capsules,args.middle)
+            report[name] = compare_window(dict(file),args.pad_radius,args.thumb_only,args.capsules,args.middle,
+                                          archive_probe_42=args.archive_probe_42)
         print(name,report[name],flush=True)
         args.output.parent.mkdir(exist_ok=True,parents=True)
         args.output.write_text(json.dumps(report,indent=2,allow_nan=False))

@@ -47,7 +47,7 @@ def simulation_pool(workers: int):
 
 
 def simulation(model: mj.MjModel, worlds: int, device: str | None = None, *, deterministic: bool | None = None,
-               render_only: bool = False):
+               render_only: bool = False, archive_probe_42: bool = False):
     """Use the compiled station's options, not mjlab's 2 ms pyramidal defaults."""
     if worlds < 1:
         raise ValueError('Expected at least one world')
@@ -58,8 +58,9 @@ def simulation(model: mj.MjModel, worlds: int, device: str | None = None, *, det
         mw = import_module('mujoco_warp')
     except ModuleNotFoundError as exc:
         raise RuntimeError('Run make mjlab-install and use .venv/bin/python') from exc
-    if mj.__version__ != '4.1.0' or mw.__version__ != mj.__version__:
-        raise RuntimeError('Use the locked MuJoCo and mujoco-warp 4.1.0 runtime')
+    required = '4.2.0' if archive_probe_42 else '4.1.0'
+    if mj.__version__ != required or mw.__version__ != required:
+        raise RuntimeError(f'Expected matching MuJoCo and mujoco-warp {required}')
     if device.startswith('cuda') and not torch.cuda.is_available():
         raise RuntimeError('CUDA unavailable; make mjlab-install or explicitly set COFOROBO_DEVICE=cpu')
     o = model.opt
@@ -283,7 +284,15 @@ class SplitStep:
         from importlib.metadata import version
         if self.name == 'native':
             return dict(engine='native',device='cpu',mujoco=mj.__version__)
-        return dict(engine='mjlab',device=str(self.sim.wp_device) if self.sim else device_name(),
+        import hashlib
+        from pathlib import Path
+
+        kernel = import_module('mujoco_warp._src.collision_gjk')
+        digest = hashlib.sha256(Path(kernel.__file__).read_bytes()).hexdigest()
+        # Preserve the exact replay identity of historical stock 4.1 recordings.
+        stock = 'c4d3227521bd3478949d72bd075dad1b8f58a1d048d3699324a866984c18fa58'
+        extra = {} if digest==stock else {'collision_gjk_sha256':digest}
+        return dict(engine='mjlab',device=str(self.sim.wp_device) if self.sim else device_name(),**extra,
                     mujoco=mj.__version__,mjlab=version('mjlab'),warp=version('warp-lang'),
                     mujoco_warp=version('mujoco-warp'),
                     deterministic=self.deterministic)
@@ -307,7 +316,7 @@ class SplitStep:
             self._skin = None
             self._graphs = _split_graphs(self.sim,self.wp,self.mw)
             self._export = self.sim.wp_data
-            if self.mw.__version__.startswith('4.1.'):
+            if self.mw.__version__ in ('4.1.0','4.2.0'):
                 # 4.1's get_data_into assumes compact island indices even when
                 # the solver has padded the rows. The controller does not use
                 # solver islands. Omit their bookkeeping only on the host mirror,

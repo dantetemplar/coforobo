@@ -1,4 +1,7 @@
 """One versioned mjlab CUDA layer for physics, expert and vision images."""
+import os
+from pathlib import Path
+
 import modal
 
 kernels = modal.Volume.from_name('coforobo-mjwarp41-kernels',create_if_missing=True)
@@ -15,6 +18,27 @@ runtime = (modal.Image.debian_slim(python_version='3.12')
                        'python -c "import mujoco, mujoco_warp; assert mujoco.__version__ == mujoco_warp.__version__ == \'4.1.0\'"')
          .env({'WARP_CACHE_PATH':'/warp-cache','COFOROBO_SIM':'mjlab','COFOROBO_DEVICE':'cuda:0','COFOROBO_ROBOT':'h2',
                'MUJOCO_GL':'egl','PYTHONPATH':'/app:/app/h2/src','OMP_NUM_THREADS':'1','OPENBLAS_NUM_THREADS':'1'}))
+
+
+# Optional experimental layer, never modify the shared stock image or host venv.
+# Mount only the verified algorithm, not another installation's whole package.
+if modal.is_local() and (overlay:=os.environ.get('COFOROBO_EPA_OVERLAY')):
+    import hashlib
+
+    from experiments.probes.warp_epa import BASE, FILE, PATCHES
+    kernel = Path(overlay)/FILE
+    digest = hashlib.sha256(kernel.read_bytes()).hexdigest()
+    if digest not in {p[2] for p in PATCHES.values()}:
+        raise ValueError(f'Unrecognised EPA overlay: {kernel}')
+    runtime = (runtime.add_local_file(kernel,'/opt/candidate_gjk.py',copy=True)
+               .run_commands('python -c "from pathlib import Path; import hashlib,importlib.metadata as md; '
+                             f'p=Path(md.distribution(\'mujoco-warp\').locate_file(\'{FILE}\')); '
+                             f'assert hashlib.sha256(p.read_bytes()).hexdigest()==\'{BASE}\'; '
+                             'src=Path(\'/opt/candidate_gjk.py\').read_bytes(); '
+                             f'assert hashlib.sha256(src).hexdigest()==\'{digest}\'; p.write_bytes(src); '
+                             'import py_compile; py_compile.compile(str(p),doraise=True)"',
+                             'python -c "from mujoco_warp._src import collision_gjk as gjk; '
+                             'assert not hasattr(gjk,\'MIN_DIST3\')"'))
 
 
 def vision_runtime():

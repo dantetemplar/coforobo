@@ -155,6 +155,9 @@ $0.00000222/GiB/s and $0.000206/L4/s times measured function time. This is
 not a billing statement, a measurement of the deterministic MCP service, or
 a price per successful episode. The final 1,233 ticks of the pair ran alone.
 
+For stock 4.1 vs 4.2 and the isolated #1982 collision experiment, see the
+[fixed-pose and dynamic EPA checks](warp-epa.md).
+
 ## GPU replay and phase checks
 
 ```sh
