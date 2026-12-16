@@ -18,8 +18,8 @@ from experiments.probes.modal_apps.warp_runtime import kernels, runtime, vision_
 app = modal.App('coforobo-bare-student')
 volume = modal.Volume.from_name('coforobo-bare', create_if_missing=True)
 SOURCE = '/data/bare_dataset_single_100/episodes'
-OUT_ROOT = '/data/bare_sim_depth_warp41_av1'
-LAS_ROOT = '/data/bare_student_warp41_av1'
+OUT_ROOT = '/data/bare_sim_depth_warp41_rgbd_av1'
+LAS_ROOT = '/data/bare_student_warp41_rgbd_av1'
 
 def assets(base):
     return (
@@ -211,12 +211,12 @@ def cached_episode(dest: Path, depth_source: str='simulator'):
         info = json.loads((dest / 'info.json').read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return None
-    depth_key = 'privileged.depth_mm' if depth_source=='simulator' else 'observation.images.depth_mm'
+    depth_key = 'observation.images.depth_mm'
     if not all((dest/'videos/chunk-000'/key/'episode_000000.mp4').is_file()
                for key in ('observation.images.left',depth_key)):
         return None
     if (info.get('episode') == dest.name and info.get('data_sha256') and info.get('depth_source')==depth_source
-            and info.get('depth_encoding')=='h264rgb-lossless-rg16le-bvalid'
+            and info.get('depth_encoding')=='av1-gray-log-mm-v1'
             and info.get('format')=='lerobot-v2.1' and info.get('renderer')=='warp' and info.get('sensor')=='cuda'):
         return info
     return None

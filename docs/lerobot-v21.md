@@ -10,13 +10,13 @@ remain separate inputs for audit, ground-truth rendering and reproducibility.
 make mjlab-install
 # Migrate verified NPZ caches to 10 Hz windowed LeRobot (existing cameras only).
 make lerobot21 LEROBOT_ROOT=/new/windows LEROBOT_INPUT=out/contact_rl
-# Add exact simulator Z to archived stereo video, verifying scene and world hashes.
+# Add AV1 simulator Z to archived stereo video, verifying scene and world hashes.
 make lerobot21-depth LEROBOT_STEREO=out/lerobot/h2-coffee-av1-v21 LEROBOT_DEPTH=/new/stereo-depth
 # Or just migrate an older 1 kHz LeRobot video export without re-encoding RGB.
 .venv/bin/python -m coforobo.scripts.repack /old/dataset /new/windows --archive out/contact_rl
 ```
 
-The local combined result is `out/lerobot/h2-coffee-sim-depth-v21/`. All 28
+The local combined result is `out/lerobot/h2-coffee-rgbd-av1-v21/`. All 28
 training-cache episodes (15,578 rows) use 544×448 stereo and a left depth track.
 The archive is one train split, not a held-out evaluation. For experiments keep
 all trajectories for a seed in the same split. A destination must not exist.
@@ -33,25 +33,22 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.utils import dataset_to_policy_features
 from coforobo.lerobot21 import policy_features, unpack_depth
 
-root = Path('out/lerobot/h2-coffee-sim-depth-v21').resolve()
+root = Path('out/lerobot/h2-coffee-rgbd-av1-v21').resolve()
 data = LeRobotDataset('local/coforobo', root=root, video_backend='torchcodec')
 inputs = dataset_to_policy_features(policy_features(data.features))
 row = data[0]
 sensors = row['observation.state_hf']       # [10, 221]
 commands = row['action'].reshape(10, 45)    # 100 Hz position targets, radians
 valid = row['target.valid'].bool()
-# Teacher / offline supervision only, before image augmentation:
-packed = (row['privileged.depth_mm'].permute(1,2,0)*255).round().byte().numpy()
+# Decode before any image augmentation:
+packed = (row['observation.images.depth_mm'].permute(1,2,0)*255).round().byte().numpy()
 depth_mm = unpack_depth(packed)             # uint16 [448, 544]
 ```
 
-**Do not pass the full feature dictionary to a policy.** LeRobot 0.3.3 maps
-all video keys to visual features before checking their prefix. Use the allowlist
-above and pass only its keys as model inputs. The deployment path must not use
-`privileged.*`, `target.*` or `observation.environment_state`. Coforobo's
-`Episode.sample` excludes the depth camera. `Recording(root, episode).depth_frame(i)`
-reads a single label with PyAV; the standard RGB-D student also keeps simulator
-labels out of the default `sample` observation.
+Depth is a policy observation in this dataset. Use the allowlist above to exclude
+privileged labels, including legacy privileged videos (LeRobot 0.3.3 otherwise
+maps every video to a visual input). Both sample APIs expose depth in metres and
+a validity mask. Recording.depth_frame(i) returns reconstructed uint16 mm.
 
 ## Timing
 
@@ -75,16 +72,20 @@ labels out of the default `sample` observation.
 - Each episode has separate `videos/chunk-NNN/<key>/episode_NNNNNN.mp4` tracks.
   `observation.images.left` and `.right` use AV1 yuv420p, GOP 2, CRF 30. The
   existing stereo video files are copied byte-for-byte, not transcoded.
-- `privileged.depth_mm` is the left optical-axis Z buffer, not ray distance,
+- `observation.images.depth_mm` is the left optical-axis Z buffer, not ray distance,
   SGBM, LAS2 or a stereo consistency mask. New station renders use Warp's depth
   buffer from the same exposure. For historical RGB the converter reconstructs
   the archived MuJoCo EGL geometry, coffee heights and plume with `qpos[e]`,
   `fields[i]` and the dose before the step. No trajectory re-integration.
-- Units: uint16 mm, rounded once, 0 for no surface, saturated at 65535. The
-  per-episode count of out-of-range pixels is `depth_saturated_pixels` for
-  archive conversions. Lossless H.264 RGB, GOP 2, CRF 0: R = low byte, G = high
-  byte, B = 255 for valid. The third byte is a mask, not extra precision. SHA-256
-  before/after decoding must match. Do not apply colour transforms to this track.
+- All cameras use the same libsvtav1 preset 8, yuv420p, GOP 2, CRF 30, 10 fps.
+  Depth is lossy. Encoding raw low/high bytes through 4:2:0 would corrupt them.
+  Instead av1-gray-log-mm-v1 interpolates log(1 + mm/300) at 0, 1, 3500 and
+  65535 mm to gray levels 0, 16, 235 and 255. Decode green codes below 8 as
+  invalid, 8–15 as 1 mm, otherwise add one code (limited-range RGB conversion bias)
+  and invert the curve. Do not colour-augment it.
+  Preserve archival lossless depth separately. Convert an existing windowed set
+  with `python -m coforobo.scripts.depth_av1 /old/lossless /new/av1`.
+  Some VS Code builds lack AV1 support; use ffplay or mpv to inspect MP4s.
 - Privileged numeric labels include object poses `[2,7]` (basket then tamper;
   XYZ and wxyz with w ≥ 0), velocities `[2,6]`, seven compression depths in m,
   dispensed mass in kg (not retained mass), seed, initial qpos/qvel and scene

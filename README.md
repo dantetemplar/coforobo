@@ -47,7 +47,7 @@ can tighten the grip without waiting for another camera frame.
 
 - **RGB-D:** Frozen Lite Any Stereo V2 H (LAS2-H) estimates depth from the rectified stereo
   pair. The visual encoder fuses the left RGB image with the aligned depth map. The policy
-  never receives ground-truth depth from the simulator.
+  uses simulator depth as an observation in the AV1 training dataset; live stereo still uses estimated depth.
 - **Proprioception and touch:** Joint positions, velocities and estimated torques (`q`, `dq`, `tau`)
   for all 45 actuated joints, two IMUs (pelvis and torso) and 33 taxels per hand. Each IMU
   reports orientation, angular velocity and specific force. The policy also receives its own

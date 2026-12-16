@@ -118,7 +118,7 @@ def cache(source: Path, folder: Path, info: dict):
     if actual != info['data_sha256']:
         raise ValueError('Student archive checksum mismatch')
     ep = StudentEpisode(source)
-    if ep.recording is not None and ep.recording.depth_source=='simulator':
+    if ep.recording is not None and ep.recording.depth_key!='observation.images.depth_mm':
         raise ValueError('Privileged depth is not a student policy observation')
     t = ep.decisions
     if ep.recording is not None:

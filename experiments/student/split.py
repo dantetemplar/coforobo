@@ -37,7 +37,7 @@ if __name__ == '__main__':
     root = Path('out/contact_rl')
     manifest = root/'bare_dataset_single_100_meta/manifest.jsonl'
     data = split([json.loads(s) for s in manifest.read_text().splitlines() if s.strip()],
-                 json.loads((root/'bare_student_warp41_av1_summary.json').read_text())['results'])
+                 json.loads((root/'bare_sim_depth_warp41_rgbd_av1_summary.json').read_text())['results'])
     for part, group in data.items():
         print(part, len(list(representatives(group))),len(group),sum(r['frames'] for r in group.values()))
     with Path('experiments/student/split01.json').open('x') as out:

@@ -149,6 +149,9 @@ class Episode:
         if self.recording is not None:
             r = self.recording
             x = dict(rgb=r.stereo(i),sensors=r.history[i].copy(),previous=r.state[i,-45:].copy())
+            if r.has_depth and r.depth_key=='observation.images.depth_mm':
+                mm = r.depth_frame(i)
+                x.update(depth=mm.astype('f')/1000.,depth_valid=mm>0)
             return x,*r.targets(i)
         else:
             a, b = self.offset[i:i+2]

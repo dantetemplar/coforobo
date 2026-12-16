@@ -15,11 +15,11 @@ from experiments.student.split import representatives
 app = modal.App('coforobo-visual-bc01')
 data = modal.Volume.from_name('coforobo-bare')
 weights = modal.Volume.from_name('coforobo-stereopatch')
-run = modal.Volume.from_name('coforobo-visual-warp41-av1', create_if_missing=True)
+run = modal.Volume.from_name('coforobo-visual-warp41-rgbd-av1', create_if_missing=True)
 mounts: dict = {'/data':data, '/weights':weights, '/student':run, '/warp-cache':kernels}
 ROOT = Path('/student')
 SOURCE = Path('/data/bare_dataset_single_100/episodes')
-STUDENT = Path('/data/bare_student_warp41_av1/episodes')
+STUDENT = Path('/data/bare_sim_depth_warp41_rgbd_av1/episodes')
 OUT = Path('out/student01')
 SPLIT = Path(__file__).with_name('split01.json')
 EXPERT = 'out/expert/fit01/checkpoint_0024.pt'
@@ -53,7 +53,8 @@ def check(name):
     from coforobo.util import digest
     row = next(g[name] for g in groups().values() if name in g)
     info = json.loads((STUDENT/name/'info.json').read_text())
-    if (info.get('renderer')!='warp' or info.get('sensor')!='cuda' or info.get('depth_source')!='las2-h'
+    if (info.get('renderer')!='warp' or info.get('sensor')!='cuda' or info.get('depth_source')!='simulator'
+            or info.get('depth_encoding')!='av1-gray-log-mm-v1'
             or info['schema'] != 'bare-student-rgbd-1' or info['episode'] != name
             or any(info[k] != v for k,v in row.items())
             or info['source']['result_sha256'] != digest(SOURCE/name/'result.json')):

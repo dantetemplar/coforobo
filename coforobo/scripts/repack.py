@@ -10,9 +10,7 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from coforobo.lerobot21 import (
-    DEPTH,
     RIGHT,
-    SIM_DEPTH,
     STRIDE,
     _stats,
     data_path,
@@ -86,10 +84,9 @@ def repack(source: Path,dest: Path,*,extra=None,archive=None):
         for key,spec in info['features'].items():
             if spec['dtype']!='video':
                 continue
-            new_key = SIM_DEPTH if key==DEPTH and rec.get('depth_source')=='simulator' else key
-            schema[new_key] = spec
-            numeric[new_key] = stat['stats'][key]
-            target = video_path(dest,new_key,i)
+            schema[key] = spec
+            numeric[key] = stat['stats'][key]
+            target = video_path(dest,key,i)
             if key in old['features']:
                 target.parent.mkdir(parents=True,exist_ok=True)
                 copyfile(video_path(source,key,i),target)

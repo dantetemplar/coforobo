@@ -91,7 +91,7 @@ lerobot21:
 	$(PY) -m coforobo.scripts.lerobot21 $(LEROBOT_ROOT) $(LEROBOT_INPUT)
 
 LEROBOT_STEREO ?= out/lerobot/h2-coffee-av1-v21
-LEROBOT_DEPTH ?= out/lerobot/h2-coffee-sim-depth-v21
+LEROBOT_DEPTH ?= out/lerobot/h2-coffee-rgbd-av1-v21
 lerobot21-depth:
 	$(PY) -m coforobo.scripts.sim_depth $(LEROBOT_STEREO) $(LEROBOT_DEPTH) --archive $(LEROBOT_INPUT)
 

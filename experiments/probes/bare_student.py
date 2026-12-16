@@ -3,14 +3,14 @@
 Student schema version bare-student-rgbd-1:
 - Per decision: 10 causal 100 Hz packets of 221 proprioceptive and tactile values.
 - 10 future targets in actuator order, flattened to 450 values; no 1 kHz sidecar.
-- 10 Hz rectified left fisheye RGB (JPEG Q96 4:4:4, 608x448) from h2-rgbd-1.
+- 10 Hz rectified left fisheye RGB (AV1 CRF 30, 608x448) from h2-rgbd-1.
 - 10 Hz simulator optical Z in millimetres (uint16, 0 = no hit, 448x608).
   Explicit disparity baselines are tagged separately.
 - Teacher-only fields from world.npz/packets.npz (qpos, qvel, fields, ctrl,
   nominal, forces, dose, observer estimates, speed, weights, ...) are excluded.
 
 The exporter renders from the recorded world qpos/fields/dose and never runs
-physics. Simulator depth is privileged offline data, not a live sensor.
+physics. Simulator depth is an AV1 observation for training, not a live sensor.
 """
 from __future__ import annotations
 
@@ -272,7 +272,7 @@ def export_episode(episode: Path, dest: Path,
                         consume(j, ticks[j], left[k], None, dense[k], valid[k])
 
     dest.mkdir(parents=True, exist_ok=False)
-    from coforobo.lerobot21 import Writer, checksum
+    from coforobo.lerobot21 import DEPTH_ENCODING, Writer, checksum
     from coforobo.telemetry import privileged
     with np.load(episode/'world.npz') as world:
         labels = privileged(world,domain,min(len(rgb_chunks),len(range(meta['rgb_lag'],len(desired),100))))
@@ -302,7 +302,7 @@ def export_episode(episode: Path, dest: Path,
         depth_shape=[int(g.height), int(g.width)],
         depth_unit='mm',
         rgb_encoding='av1-yuv420p-g2-crf30',
-        depth_encoding='h264rgb-lossless-rg16le-bvalid',
+        depth_encoding=DEPTH_ENCODING,
         depth_has_invalid_zero=True,
         geometry=geometry,
         noise=float(meta['noise']),
@@ -389,7 +389,7 @@ class StudentEpisode:
         if self.recording is not None:
             r = self.recording
             x = dict(rgb=rgb,sensors=r.history[i].copy(),previous=r.state[i,-45:].copy())
-            if r.depth_source!='simulator':
+            if r.depth_key=='observation.images.depth_mm':
                 x.update(depth=depth,depth_valid=valid_depth)
             return x,*r.targets(i)
         x = dict(

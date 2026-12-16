@@ -40,7 +40,7 @@ class LeRobot21(unittest.TestCase):
         tab = pq.read_table(data_path(self.root,1))
         self.assertEqual(set(tab.column_names),set(info['features'])-{LEFT,DEPTH})
         self.assertEqual(info['total_videos'],4)
-        for key,codec,fmt in [(LEFT,'av1','yuv420p'),(DEPTH,'h264','gbrp')]:
+        for key,codec,fmt in [(LEFT,'av1','yuv420p'),(DEPTH,'av1','yuv420p')]:
             with av.open(str(video_path(self.root,key,1))) as track:
                 stream = track.streams.video[0]
                 self.assertEqual(stream.codec_context.codec.canonical_name,codec)
@@ -53,7 +53,8 @@ class LeRobot21(unittest.TestCase):
         row = tab['observation.state'][1].as_py()
         self.assertEqual((row[0],row[-1],tab['action'][1].as_py()[0]),(115.,119.,120.))
         rec = Recording(self.root,1)
-        np.testing.assert_array_equal(rec.depth(),self.depth)
+        self.assertEqual(rec.depth().dtype,np.uint16)
+        self.assertEqual(rec.depth().shape,self.depth.shape)
         self.assertEqual(rec.actions.shape,(3,10,45))
         np.testing.assert_array_equal(rec.actions[1,:,0],np.arange(120,220,10))
         np.testing.assert_array_equal(rec.history[1,:,0],np.arange(25,125,10))
@@ -95,8 +96,9 @@ class LeRobot21(unittest.TestCase):
         mm = depth_mm(np.array([.123,84.256645,100.,0.,np.inf,np.nan]),100.)
         self.assertEqual(mm.dtype,np.uint16)
         np.testing.assert_array_equal(mm,[123,65535,0,0,0,0])
-        depth = self.depth.copy()
-        depth[1,1,1] = mm[1]
+        depth = np.full_like(self.depth,500)
+        depth[:,:,:32] = 0
+        depth[:,:,64:] = 1500
         ok,jpeg = cv2.imencode('.jpg',np.full((64,192,3),123,'u1'))
         assert ok
         w = Writer(self.root)
@@ -106,12 +108,16 @@ class LeRobot21(unittest.TestCase):
         full = Recording(self.root)
         self.assertEqual(full.depth_source,'simulator')
         self.assertEqual(full.stereo(0).shape,(2,64,96,3))
-        np.testing.assert_array_equal(full.depth(),depth)
+        np.testing.assert_allclose(full.depth(),depth,atol=40)
+        self.assertFalse(full.depth()[:,:,:24].any())
         features = json.loads((self.root/'meta/info.json').read_text())['features']
-        self.assertIn(SIM_DEPTH,features)
+        self.assertIn(DEPTH,features)
+        self.assertNotIn(SIM_DEPTH,features)
         self.assertNotIn(SIM_DEPTH,policy_features(features))
-        self.assertEqual(set(policy_features(features)),{LEFT,RIGHT,'observation.state','observation.state_hf'})
-        self.assertNotIn('depth',Episode(self.root).sample(0)[0])
+        self.assertEqual(set(policy_features(features)),{LEFT,RIGHT,DEPTH,'observation.state','observation.state_hf'})
+        sample = Episode(self.root).sample(0)[0]
+        np.testing.assert_array_equal(sample['depth_valid'],full.depth_frame(0)>0)
+        np.testing.assert_allclose(sample['depth'],full.depth_frame(0)/1000.)
         p = pq.ParquetFile(data_path(self.root)).metadata.row_group(0)
         for i in range(p.num_columns):
             column = p.column(i)

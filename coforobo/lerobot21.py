@@ -71,8 +71,7 @@ def _images(item):
     if depth is not None:
         if depth.shape!=frames[LEFT].shape[:2] or depth.dtype!=np.uint16:
             raise ValueError('Expected aligned uint16 millimetres')
-        packed = np.stack([(depth>0)*255,depth>>8,depth&255],axis=-1).astype('u1')
-        frames[depth_key] = packed
+        frames[depth_key] = pack_depth(depth)
     result = {}
     for key,bgr in frames.items():
         mean,std = cv2.meanStdDev(bgr)
@@ -145,8 +144,27 @@ def _decode(payload):
     return cv2.cvtColor(bgr,cv2.COLOR_BGR2RGB)
 
 
-def unpack_depth(rgb,encoding='h264rgb-lossless-rg16le-bvalid'):
-    """Recover integer mm from lossless RGB bytes. Zero means no surface."""
+DEPTH_ENCODING = 'av1-gray-log-mm-v1'
+# Smooth grayscale survives 4:2:0. Reserve black for invalid rays and give
+# manipulation distances most of the code space, with a coarse far range.
+_CODES = [0,16,235,255]
+_MM = [0,1,3500,65535]
+_LOG = np.log1p(np.array(_MM)/300.)
+_ENCODE = np.interp(np.log1p(np.arange(65536)/300.),_LOG,_CODES).round().astype('u1')
+# Limited-range YUV420 -> RGB in PyAV and TorchCodec biases gray by one code.
+_DECODE = (300*np.expm1(np.interp(np.arange(256)+1,_CODES,_LOG))).round().astype('u2')
+_DECODE[:8] = 0
+_DECODE[8:16] = 1
+
+
+def pack_depth(mm):
+    return cv2.cvtColor(_ENCODE[mm],cv2.COLOR_GRAY2BGR)
+
+
+def unpack_depth(rgb,encoding=DEPTH_ENCODING):
+    """Decode approximate millimetres, or exact bytes from legacy recordings."""
+    if encoding==DEPTH_ENCODING:
+        return _DECODE[rgb[...,1]]
     if encoding not in ('h264rgb-lossless-rg16le-bvalid','png-rg16le-bvalid'):
         raise ValueError(f'Unsupported depth encoding: {encoding}')
     mm = rgb[...,0].astype(np.uint16) | (rgb[...,1].astype(np.uint16)<<8)
@@ -157,7 +175,7 @@ def unpack_depth(rgb,encoding='h264rgb-lossless-rg16le-bvalid'):
 
 def policy_features(features):
     """Apply before LeRobot maps *any* video (including privileged ones) to VISUAL."""
-    allowed = {'observation.state','observation.state_hf',LEFT,RIGHT}
+    allowed = {'observation.state','observation.state_hf',LEFT,RIGHT,DEPTH}
     return {k:v for k,v in features.items() if k in allowed}
 
 
@@ -296,10 +314,10 @@ class Writer:
 
     def add(self,values,desired,images,lag,rgb_lag,actuators,*,depth=None,source=None,
             stereo_depth=False,depth_source=None,labels=None):
-        depth_key = SIM_DEPTH if depth_source=='simulator' else DEPTH
+        depth_key = DEPTH
         depth_encoding = None
         if depth is not None:
-            depth_encoding = 'h264rgb-lossless-rg16le-bvalid'
+            depth_encoding = DEPTH_ENCODING
         if depth is None and (stereo_depth or depth_source is not None):
             raise ValueError('Missing depth for requested camera schema')
         n = len(desired)
