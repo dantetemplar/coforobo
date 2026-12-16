@@ -73,8 +73,10 @@ def compatibility(name: str, physical: bool):
     path = ROOT/'refs'/(name+'.npz')
     from coforobo.lerobot21 import Recording
     with np.load(SOURCE/name/'world.npz') as world:
-        desired = Recording(STUDENT/name).desired
-        np.testing.assert_array_equal(desired, world['nominal'].astype('f'))
+        rec = Recording(STUDENT/name)
+        nominal = world['nominal'].astype('f')
+        idx = rec.decisions[:,None]+np.arange(0,100,10)
+        np.testing.assert_array_equal(rec.actions,nominal[idx.clip(max=len(nominal)-1)])
     if not path.exists():
         tmp = Path('/tmp')/(name+'.npz')
         tmp.unlink(missing_ok=True)
@@ -88,7 +90,7 @@ def compatibility(name: str, physical: bool):
         tmp.unlink()
         run.commit()
     with np.load(path) as a:
-        delta = np.abs(a['nominal']-desired)
+        delta = np.abs(a['nominal']-nominal)
     row = dict(name=name, samples=info['samples'], peak_rad=float(delta.max()), mean_rad=float(delta.mean()))
     if physical:
         row['physical'] = evaluate(path, Path('/expert.pt'))

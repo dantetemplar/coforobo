@@ -118,14 +118,27 @@ def cache(source: Path, folder: Path, info: dict):
     if actual != info['data_sha256']:
         raise ValueError('Student archive checksum mismatch')
     ep = StudentEpisode(source)
-    if not np.array_equal(ep.decisions,np.arange(ep.rgb_lag,len(ep.desired),100)) or ep.channels.shape[1]!=221:
-        raise ValueError('Sensor or frame schema changed')
+    if ep.recording is not None and ep.recording.depth_source=='simulator':
+        raise ValueError('Privileged depth is not a student policy observation')
     t = ep.decisions
-    history = np.maximum(0,t[:,None]-ep.lag-10*np.arange(9,-1,-1))
-    idx = t[:,None]+np.arange(19,300,20)
-    prev = ep.desired[t-1]
-    target = ep.desired[idx.clip(max=len(ep.desired)-1)] - prev[:,None]
-    inputs = np.column_stack((ep.channels[history].reshape(len(t),-1), prev))
+    if ep.recording is not None:
+        r = ep.recording
+        prev = r.state[:,-45:]
+        inputs = np.column_stack((r.history.reshape(len(t),-1),prev))
+        commands,masks = zip(*(r.targets(i,servo=True) for i in range(len(t))),strict=True)
+        target = np.stack(commands)-prev[:,None]
+        valid = np.stack(masks)
+        n = r.samples
+    else:
+        n = len(ep.desired)
+        history = np.maximum(0,t[:,None]-ep.lag-10*np.arange(9,-1,-1))
+        idx = t[:,None]+np.arange(19,300,20)
+        prev = ep.desired[t-1]
+        target = ep.desired[idx.clip(max=n-1)]-prev[:,None]
+        valid = idx<n
+        inputs = np.column_stack((ep.channels[history].reshape(len(t),-1),prev))
+    if not np.array_equal(t,np.arange(ep.rgb_lag,n,100)) or inputs.shape[1]!=2255:
+        raise ValueError('Sensor or frame schema changed')
     features = []
     for i in range(0,len(t),32):
         rgb = np.stack([ep.frame(j)[0] for j in range(i,min(i+32,len(t)))])
@@ -133,7 +146,7 @@ def cache(source: Path, folder: Path, info: dict):
     report = dict(name=source.name, decisions=len(t), data_sha256=info['data_sha256'],
                   seconds=time.monotonic()-start, shape=[len(t),GRID.tokens,817])
     item = dict(report=report, vision=torch.cat(features), sensors=torch.from_numpy(inputs).float(),
-                delta=torch.from_numpy(target).float(), valid=torch.from_numpy(idx<len(ep.desired)))
+                delta=torch.from_numpy(target).float(), valid=torch.from_numpy(valid))
     with dest.open('xb') as f:
         torch.save(item,f)
     return report

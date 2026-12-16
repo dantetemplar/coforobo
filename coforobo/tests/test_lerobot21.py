@@ -54,7 +54,13 @@ class LeRobot21(unittest.TestCase):
         self.assertEqual((row[0],row[-1],tab['action'][1].as_py()[0]),(115.,119.,120.))
         rec = Recording(self.root,1)
         np.testing.assert_array_equal(rec.depth(),self.depth)
-        np.testing.assert_array_equal(rec.desired,self.command)
+        self.assertEqual(rec.actions.shape,(3,10,45))
+        np.testing.assert_array_equal(rec.actions[1,:,0],np.arange(120,220,10))
+        np.testing.assert_array_equal(rec.history[1,:,0],np.arange(25,125,10))
+        np.testing.assert_array_equal(rec.history[0,:,0],[0]*8+[5,15])
+        self.assertEqual(tab['target.valid'][2].as_py(),[1]+[0]*9)
+        self.assertFalse((self.root/'coforobo').exists())
+        self.assertEqual(rec.targets(1,servo=True)[0][0,0],139.)
         stats = json.loads((self.root/'meta/episodes_stats.jsonl').read_text().splitlines()[1])['stats']
         self.assertEqual(stats['action']['count'],[3])
         self.assertEqual(stats['action']['mean'][0],120.)
@@ -82,6 +88,51 @@ class LeRobot21(unittest.TestCase):
             self.assertGreater(cv2.PSNR(expected,actual),24.)
         np.testing.assert_array_equal(x['sensors'][:,0],np.arange(26,117,10))
         self.assertEqual((x['previous'][0],y[0,0],valid.sum()),(120.,121.,5))
+
+    def test_ground_truth_stereo_and_training_profile(self):
+        from coforobo.lerobot21 import SIM_DEPTH, policy_features
+        from coforobo.perception.ground_truth import depth_mm
+        mm = depth_mm(np.array([.123,84.256645,100.,0.,np.inf,np.nan]),100.)
+        self.assertEqual(mm.dtype,np.uint16)
+        np.testing.assert_array_equal(mm,[123,65535,0,0,0,0])
+        depth = self.depth.copy()
+        depth[1,1,1] = mm[1]
+        ok,jpeg = cv2.imencode('.jpg',np.full((64,192,3),123,'u1'))
+        assert ok
+        w = Writer(self.root)
+        w.add(self.channels,self.command,[jpeg]*3,5,20,JOINTS,depth=depth,
+              stereo_depth=True,depth_source='simulator')
+        w.finish()
+        full = Recording(self.root)
+        self.assertEqual(full.depth_source,'simulator')
+        self.assertEqual(full.stereo(0).shape,(2,64,96,3))
+        np.testing.assert_array_equal(full.depth(),depth)
+        features = json.loads((self.root/'meta/info.json').read_text())['features']
+        self.assertIn(SIM_DEPTH,features)
+        self.assertNotIn(SIM_DEPTH,policy_features(features))
+        self.assertEqual(set(policy_features(features)),{LEFT,RIGHT,'observation.state','observation.state_hf'})
+        self.assertNotIn('depth',Episode(self.root).sample(0)[0])
+        p = pq.ParquetFile(data_path(self.root)).metadata.row_group(0)
+        for i in range(p.num_columns):
+            column = p.column(i)
+            self.assertEqual(column.compression,'ZSTD')
+            if column.physical_type=='FLOAT':
+                self.assertIn('BYTE_STREAM_SPLIT',column.encodings)
+
+    def test_privileged_time_alignment(self):
+        from coforobo.telemetry import privileged
+        world = dict(qpos=np.zeros((201,67)),qvel=np.zeros((201,64)),depth=np.zeros((201,7)),
+                     dose=np.arange(201)/201,grip_n=np.ones((201,3)),patch_n=np.ones((201,7)))
+        for key in ('base_n','fork_n','pad_n','tamp_n'):
+            world[key] = np.arange(201.)
+        world['qpos'][:,[-11,-4]] = -1.
+        domain = dict(seed=1,friction=[1]*3,pad_time=.005,gain=1.,com=[0]*3,light=1.,
+                      tint=[1]*3,noise=0.,lag_ms=2,rgb_lag_ms=10)
+        labels = privileged(world,domain,3)
+        self.assertTrue(all(k.startswith('privileged.') for k in labels))
+        self.assertFalse(labels['privileged.contact_force'][0].any())
+        self.assertEqual(labels['privileged.contact_force'][1,-1,3],99.)
+        self.assertTrue((labels['privileged.object_pose'][:,:,3]==1.).all())
 
     def test_invalid_source(self):
         w = Writer(self.root)

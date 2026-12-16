@@ -1,89 +1,95 @@
-# LeRobot Dataset v2.1 — H2 / Dex3
+# LeRobot Dataset v2.1: H2 / Dex3
 
-`coforobo.dataset.export` and `experiments.probes.bare_student.export_episode` write
-**LeRobot v2.1** training data. The raw physics replay, sensor archive, audit
-receipts, optimizer checkpoints and derived feature tensors are different
-artifacts; they are not replaced with LeRobot samples.
+The training set has **one row per 10 Hz camera exposure**, 100 Hz histories
+and target chunks. It contains no 1 kHz sidecar. The original simulation logs
+remain separate inputs for audit, ground-truth rendering and reproducibility.
 
-## Convert an existing training cache
+## Build and read
 
 ```sh
 make mjlab-install
-make lerobot21 LEROBOT_ROOT=out/lerobot/h2-coffee-av1-v21 LEROBOT_INPUT=out/contact_rl
-# Or specify one or more cache directories, not the raw physical trajectory:
-.venv/bin/python -m coforobo.scripts.lerobot21 /new/dataset /path/to/il /path/to/other/il
+# Migrate verified NPZ caches to 10 Hz windowed LeRobot (existing cameras only).
+make lerobot21 LEROBOT_ROOT=/new/windows LEROBOT_INPUT=out/contact_rl
+# Add exact simulator Z to archived stereo video, verifying scene and world hashes.
+make lerobot21-depth LEROBOT_STEREO=out/lerobot/h2-coffee-av1-v21 LEROBOT_DEPTH=/new/stereo-depth
+# Or just migrate an older 1 kHz LeRobot video export without re-encoding RGB.
+.venv/bin/python -m coforobo.scripts.repack /old/dataset /new/windows --archive out/contact_rl
 ```
 
-The converter checks `ready.json` / `info.json` hashes, sorts source paths,
-rejects an existing destination, and publishes `meta/info.json` last. Do not mix
-stereo and RGB-D caches in one dataset. The output has a single `train` split;
-this is a conversion, not a held-out evaluation or permission to train on test
-seeds. Build separate roots per split when performing experiments. The existing
-student train/validation/test protocol remains in `experiments/student/split.py`.
+The local combined result is `out/lerobot/h2-coffee-sim-depth-v21/`. All 28
+training-cache episodes (15,578 rows) use 544×448 stereo and a left depth track.
+The archive is one train split, not a held-out evaluation. For experiments keep
+all trajectories for a seed in the same split. A destination must not exist.
 
-## Reading
-
-Use `lerobot==0.3.3` (which defines `CODEBASE_VERSION = 'v2.1'`) in a separate
-consumer environment. Installing the modern v3 package into the simulator is
-neither required nor recommended. Use TorchCodec matching your PyTorch build
-(tested with torch 2.11.0+cu128, torchcodec 0.11.0+cpu and FFmpeg 8). A local
-load can run fully offline:
+For LeRobot 0.3.3 (`CODEBASE_VERSION = 'v2.1'`) use a separate environment with
+matching TorchCodec (tested torch 2.11.0+cu128, torchcodec 0.11.0+cpu, FFmpeg 8).
+The ordinary Parquet columns use Zstd level 9 and BYTE_STREAM_SPLIT without a
+dictionary. `observation.state_hf` and other matrices are standard Hugging Face
+Array2D fields stored as Parquet lists. No custom decoder is needed for telemetry.
 
 ```python
 from pathlib import Path
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.utils import dataset_to_policy_features
+from coforobo.lerobot21 import policy_features, unpack_depth
 
-root = Path('out/lerobot/h2-coffee-av1-v21').resolve()
+root = Path('out/lerobot/h2-coffee-sim-depth-v21').resolve()
 data = LeRobotDataset('local/coforobo', root=root, video_backend='torchcodec')
-sample = data[0]
-state = sample['observation.state']  # [266], float32
-command = sample['action']          # [45], position targets, radians
-left = sample['observation.images.left']  # [3,448,544] for the stereo archive
+inputs = dataset_to_policy_features(policy_features(data.features))
+row = data[0]
+sensors = row['observation.state_hf']       # [10, 221]
+commands = row['action'].reshape(10, 45)    # 100 Hz position targets, radians
+valid = row['target.valid'].bool()
+# Teacher / offline supervision only, before image augmentation:
+packed = (row['privileged.depth_mm'].permute(1,2,0)*255).round().byte().numpy()
+depth_mm = unpack_depth(packed)             # uint16 [448, 544]
 ```
 
-For Coforobo's native causal history and action chunks (no LeRobot dependency):
+**Do not pass the full feature dictionary to a policy.** LeRobot 0.3.3 maps
+all video keys to visual features before checking their prefix. Use the allowlist
+above and pass only its keys as model inputs. The deployment path must not use
+`privileged.*`, `target.*` or `observation.environment_state`. Coforobo's
+`Episode.sample` excludes the depth camera. `Recording(root, episode).depth_frame(i)`
+reads a single label with PyAV; the standard RGB-D student also keeps simulator
+labels out of the default `sample` observation.
 
-```python
-from coforobo.dataset import Episode
+## Timing
 
-sequence = Episode(root, episode=0)
-x, targets, valid = sequence.sample(0)  # 10x221 history, 30x45 targets, 30 mask
-```
+- Row `i` uses exposure tick `e = i*100` ms. Camera timestamps are `i/10` seconds,
+  starting at zero. The observation becomes available at `t = e + rgb_lag_ms`.
+  The two latencies in `meta/coforobo.jsonl` come from each recorded episode.
+- `observation.state_hf` contains ten packets, oldest first, at ticks
+  `max(0, t - lag_ms - [90,80,...,0])`. The initial packet pads the start.
+  Columns are q, dq, tau (45 each, SDK order), two IMUs (20) and two hands (66).
+- `observation.state` is 266 float32 values: the most recent packet plus the
+  previous nominal command at `t-1`. No future action is part of the observation.
+- `action` is 450 float32 values: `[t,t+10,...,t+90]` in actuator order, flattened
+  time-major. `target.valid` is a ten-element 0/1 mask. Padding uses the final
+  command. An exposure arriving after the last command contributes no row.
+  RGB-D-only exports also store `target.servo` for the historical student loss
+  at 19, 39, 59, 79 and 99 ms. No 1 ms stream is stored. The older `Episode.sample`
+  API gathers 30 targets at 20 ms spacing from consecutive rows, with a mask.
 
-For RGB-D use `experiments.probes.bare_student.StudentEpisode(root, episode=0)`.
-The dataset contains the left rectified exposure and a **lossless H.264 RGB MP4** under
-`observation.images.depth_mm`. This is not an RGB camera. Decode unaugmented
-RGB bytes as `R + 256*G` millimetres (`B == 255` valid; `0` mm invalid). When
-using the official loader first convert CHW floats with
-`(depth.permute(1,2,0)*255).round().byte().numpy()`, then use
-`coforobo.lerobot21.unpack_depth`. Never apply colour augmentation to this field.
-The production cloud cache requires LAS2-H; local SGBM debug exports are labelled
-separately and are not accepted as LAS2. The stereo archive instead contains
-separate AV1 tracks `observation.images.left` and `.right`. RGB is lossy: validate
-perception again before comparing checkpoints to the earlier image-backed data.
+## Simulator labels
 
-## Timing and layout
-
-- `meta/info.json`, `tasks.jsonl`, `episodes.jsonl`, `episodes_stats.jsonl` and
-  `data/chunk-NNN/episode_NNNNNN.parquet` use the v2.1 video layout. Each
-  completed episode gets one MP4 per camera in
-  `videos/chunk-NNN/<video_key>/episode_NNNNNN.mp4`. Legacy image-backed datasets
-  remain readable. The new writer uses PyAV with libsvtav1, yuv420p, GOP 2,
-  CRF 30, preset 8. Depth uses libx264rgb CRF 0 (GBRP, no chroma subsampling),
-  also GOP 2. Depth bytes and validity are hashed before encoding and after full
-  decode. A mismatch fails export. Every track is checked for codec, format,
-  timestamps, frame count and keyframe spacing before publishing metadata.
-- 10 Hz row `i` uses exposure tick `100*i` and decision tick
-  `t = 100*i + rgb_lag_ms`. The first timestamp is zero. No frame is duplicated
-  at 1 kHz or matched to a future decision. Exposures arriving after the final
-  command are omitted. `index` is global; `frame_index` starts at zero per episode.
-- `observation.state` contains q, dq, tau (45 each in SDK order), both IMUs (20),
-  left/right pressure cells (66) from `max(0,t-lag_ms)`, plus the previous issued
-  target (45, actuator order, tick `t-1`). `action` is the nominal target at `t`,
-  not simulator `ctrl`. See the exact joint names in `meta/info.json`.
-- `meta/coforobo.jsonl` records lag and source information. An optional-to-LeRobot
-  extension `coforobo/telemetry/episode_NNNNNN.parquet` keeps every original
-  millisecond of the robot channels and nominal targets. The Coforobo reader uses
-  this sidecar for 10 ms sensor histories and 20 ms action horizons. Never use
-  arbitrary future rows as observations. No object poses, task judge, simulator
-  contact IDs, privileged control forces or ground-truth depth enter these tables.
+- Each episode has separate `videos/chunk-NNN/<key>/episode_NNNNNN.mp4` tracks.
+  `observation.images.left` and `.right` use AV1 yuv420p, GOP 2, CRF 30. The
+  existing stereo video files are copied byte-for-byte, not transcoded.
+- `privileged.depth_mm` is the left optical-axis Z buffer, not ray distance,
+  SGBM, LAS2 or a stereo consistency mask. New station renders use Warp's depth
+  buffer from the same exposure. For historical RGB the converter reconstructs
+  the archived MuJoCo EGL geometry, coffee heights and plume with `qpos[e]`,
+  `fields[i]` and the dose before the step. No trajectory re-integration.
+- Units: uint16 mm, rounded once, 0 for no surface, saturated at 65535. The
+  per-episode count of out-of-range pixels is `depth_saturated_pixels` for
+  archive conversions. Lossless H.264 RGB, GOP 2, CRF 0: R = low byte, G = high
+  byte, B = 255 for valid. The third byte is a mask, not extra precision. SHA-256
+  before/after decoding must match. Do not apply colour transforms to this track.
+- Privileged numeric labels include object poses `[2,7]` (basket then tamper;
+  XYZ and wxyz with w ≥ 0), velocities `[2,6]`, seven compression depths in m,
+  dispensed mass in kg (not retained mass), seed, initial qpos/qvel and scene
+  parameters. `privileged.contact_force` contains ten completed-step observations
+  at 10 ms intervals ending at `e-1`, zero before reset. Channel order: three
+  left finger loads, basket base, fork, button, tamper, seven pressure patches (N).
+  `privileged.sim_params` stores friction (3), pad time, gain, COM (3), light,
+  tint (3), sensor noise, encoder lag and RGB lag in ms.

@@ -43,6 +43,10 @@ class WarpStereoTest(unittest.TestCase):
             np.testing.assert_array_equal(empty,np.stack(eyes._render(q,bed.surface(),0.,0)))
             pair = eyes.pair(q,h,.5,1,1.,np.random.default_rng(42),grains)
             self.assertEqual(pair.shape,(2,g.height,g.match,3))
+            mm = eyes.simulator_depth_mm(q,h,.5,1,grains)
+            self.assertEqual(mm.shape,(g.height,g.width))
+            self.assertEqual(mm.dtype,np.uint16)
+            self.assertGreater(float(np.mean(mm>0)),.2)
             self.assertGreater(float(pair.std()),5.)
             for a,b in zip(original,(m.cam_quat,m.geom_rgba,m.geom_size,m.geom_contype),strict=True):
                 np.testing.assert_array_equal(a,b)

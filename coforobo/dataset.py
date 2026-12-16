@@ -73,15 +73,20 @@ def write_cache(folder: Path, dest: Path, domain: Domain, source: str, audit_dig
     for k, x in values.items():
         if len(x) != len(desired) or not np.isfinite(x).all():
             raise ValueError('Invalid channel: '+k)
+    from dataclasses import asdict
+
+    from coforobo.telemetry import privileged
     with np.load(folder/'world.npz') as world:
         poses, dose, fields = world['qpos'], world['dose'], world['fields']
+        labels = privileged(world,asdict(domain),len(range(domain.rgb_lag_ms,len(poses),100)))
     m, _ = domain.build()
     eyes = Eyes(m)
-    frames = []
+    frames,depths = [],[]
     try:
         for j, t in enumerate(range(0, len(poses), 100)):
             # Use only data available before this integration, never post-step dose.
             rgb = eyes.frame(poses[t], fields[j], dose[t-1] if t else 0., t).rgb
+            depths.append(eyes.simulator_depth_mm())
             jpeg = pack(rgb, domain.noise, rng)
             restored = unpack(jpeg)
             if np.std(restored, axis=(1, 2, 3)).min() < 5.:
@@ -92,6 +97,7 @@ def write_cache(folder: Path, dest: Path, domain: Domain, source: str, audit_dig
     from coforobo.lerobot21 import Writer, checksum
     writer = Writer(dest)
     writer.add(values,desired,frames,domain.lag_ms,domain.rgb_lag_ms,[m.actuator(i).name for i in range(m.nu)],
+               depth=depths,stereo_depth=True,depth_source='simulator',labels=labels,
                source=dict(seed=domain.seed,audit=audit_digest))
     writer.finish()
     data = Episode(dest)
@@ -116,7 +122,6 @@ class Episode:
             record = self.recording = Recording(path,episode)
             if record.rgbd:
                 raise ValueError('Expected stereo, not RGB-D')
-            self.desired,self.channels = record.desired,record.channels
             self.lag,self.rgb_lag,self.decisions = record.lag,record.rgb_lag,record.decisions
             return
         if episode:
@@ -142,7 +147,9 @@ class Episode:
         t = self.decisions[i]
         history = np.maximum(0, t-np.arange(9, -1, -1)*10-self.lag)
         if self.recording is not None:
-            rgb = self.recording.stereo(i)
+            r = self.recording
+            x = dict(rgb=r.stereo(i),sensors=r.history[i].copy(),previous=r.state[i,-45:].copy())
+            return x,*r.targets(i)
         else:
             a, b = self.offset[i:i+2]
             rgb = unpack(self.buf[a:b])

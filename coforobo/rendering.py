@@ -254,5 +254,19 @@ class Eyes:
         rotations = np.stack([cam.xmat.reshape(3,3) for cam in cameras])*[1,-1,-1]
         return StereoPair(rgb.cpu().numpy(),origins,rotations)
 
+    def simulator_depth_mm(self) -> np.ndarray:
+        """Privileged left-eye Z from the preceding frame; not part of StereoPair."""
+        from coforobo.perception.ground_truth import depth_mm
+        if isinstance(self.view,SurfaceView):
+            self.view.update_scene(self.data,camera=EYES[0])
+            self.view.renderer.enable_depth_rendering()
+            try:
+                z = self.view.render()
+            finally:
+                self.view.renderer.disable_depth_rendering()
+        else:
+            z = self.view.last_depth()
+        return depth_mm(z,self.model.stat.extent*self.model.vis.map.zfar)
+
     def close(self) -> None:
         self.view.close()

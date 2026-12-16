@@ -1,4 +1,4 @@
-"""LeRobot v2.1 decision rows and a lossless, robot-only 1 kHz Parquet sidecar."""
+"""LeRobot v2.1: one 10 Hz row with causal sensor history and 100 Hz command chunks."""
 from __future__ import annotations
 
 import hashlib
@@ -12,6 +12,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from coforobo import telemetry as signals
 from coforobo.control.proprio import JOINTS
 from coforobo.episode_video import CRF, GOP, VIDEO_PATH, Decoder, Encoder, video_info
 
@@ -23,6 +24,7 @@ TASK = 'Pick up the portafilter, dispense coffee, tamp the grounds and return th
 LEFT = 'observation.images.left'
 RIGHT = 'observation.images.right'
 DEPTH = 'observation.images.depth_mm'
+SIM_DEPTH = 'privileged.depth_mm'
 CHANNELS = {'q':(45,), 'dq':(45,), 'tau':(45,), 'imu':(2,10), 'touch':(2,33)}
 
 
@@ -42,7 +44,8 @@ def checksum(root: Path, episode: int = 0) -> str:
     digest = hashlib.sha256()
     features = json.loads((root/'meta/info.json').read_text())['features']
     tracks = [video_path(root,k,episode) for k,v in features.items() if v['dtype']=='video']
-    for path in (data_path(root,episode),telemetry_path(root,episode),*tracks):
+    aux = telemetry_path(root,episode)
+    for path in (data_path(root,episode),*([aux] if aux.exists() else []),*tracks):
         with path.open('rb') as f:
             for block in iter(lambda: f.read(1<<20),b''):
                 digest.update(block)
@@ -56,19 +59,20 @@ def _json(path, value):
 
 
 def _images(item):
-    encoded,depth = item
+    encoded,depth,stereo,depth_key = item
     image = cv2.imdecode(np.frombuffer(encoded,np.uint8),cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError('Corrupt camera exposure')
-    if depth is None:
+    if stereo:
         left,right = np.hsplit(image,2)
         frames = {LEFT:left,RIGHT:right}
     else:
-        if depth.shape!=image.shape[:2] or depth.dtype!=np.uint16:
+        frames = {LEFT:image}
+    if depth is not None:
+        if depth.shape!=frames[LEFT].shape[:2] or depth.dtype!=np.uint16:
             raise ValueError('Expected aligned uint16 millimetres')
-        # Lossless RGB bytes = [low, high, valid]. No lossy video or 8-bit depth quantization.
         packed = np.stack([(depth>0)*255,depth>>8,depth&255],axis=-1).astype('u1')
-        frames = {LEFT:image,DEPTH:packed}
+        frames[depth_key] = packed
     result = {}
     for key,bgr in frames.items():
         mean,std = cv2.meanStdDev(bgr)
@@ -81,11 +85,17 @@ def _images(item):
 def _numeric(values):
     if values.ndim==1:
         return pa.array(values)
+    if values.ndim==3:
+        flat = pa.array(values.ravel())
+        rows = pa.ListArray.from_arrays(np.arange(0,len(flat)+1,values.shape[2],dtype='i4'),flat)
+        return pa.ListArray.from_arrays(np.arange(0,len(rows)+1,values.shape[1],dtype='i4'),rows)
     return pa.FixedSizeListArray.from_arrays(pa.array(values.ravel()),values.shape[1])
 
 
 def _stats(x):
-    x = x.reshape(len(x),-1).astype(float)
+    x = x.astype(float)
+    if x.ndim==1:
+        x = x[:,None]
     return dict(min=x.min(0).tolist(),max=x.max(0).tolist(),mean=x.mean(0).tolist(),
                 std=x.std(0).tolist(),count=[len(x)])
 
@@ -104,6 +114,15 @@ def _schema(features):
     for key,spec in features.items():
         dtype,shape = spec['dtype'],spec['shape']
         if dtype=='video':
+            continue
+        if len(shape)==2:
+            # Hugging Face Array2D is stored as ordinary nested Parquet LISTs.
+            field = pa.list_(pa.list_(pa.from_numpy_dtype(dtype)))
+            spec = {'_type':'Array2D','shape':shape,'dtype':dtype}
+            hf[key] = spec
+            fields.append(pa.field(key,field,metadata={
+                b'ARROW:extension:name':b'datasets.features.features.Array2DExtensionType',
+                b'ARROW:extension:metadata':json.dumps([shape,dtype]).encode()}))
             continue
         if dtype=='image':
             field = pa.struct([('bytes',pa.binary()),('path',pa.string())])
@@ -126,16 +145,49 @@ def _decode(payload):
     return cv2.cvtColor(bgr,cv2.COLOR_BGR2RGB)
 
 
-def unpack_depth(rgb):
-    """Recover uint16 mm from a lossless RGB frame. Zero denotes invalid disparity."""
+def unpack_depth(rgb,encoding='h264rgb-lossless-rg16le-bvalid'):
+    """Recover integer mm from lossless RGB bytes. Zero means no surface."""
+    if encoding not in ('h264rgb-lossless-rg16le-bvalid','png-rg16le-bvalid'):
+        raise ValueError(f'Unsupported depth encoding: {encoding}')
     mm = rgb[...,0].astype(np.uint16) | (rgb[...,1].astype(np.uint16)<<8)
     if not np.array_equal(rgb[...,2],(mm>0)*255):
         raise ValueError('Depth payload validity mismatch')
     return mm
 
 
+def policy_features(features):
+    """Apply before LeRobot maps *any* video (including privileged ones) to VISUAL."""
+    allowed = {'observation.state','observation.state_hf',LEFT,RIGHT}
+    return {k:v for k,v in features.items() if k in allowed}
+
+
+def decision_data(sensors,desired,decisions,lag,episode,base,actuators,*,servo=False,labels=None):
+    columns = signals.windows(sensors,desired,decisions,lag,servo=servo)
+    if labels:
+        if any(not k.startswith('privileged.') or len(v)!=len(decisions) for k,v in labels.items()):
+            raise ValueError('Invalid privileged label keys or lengths')
+        columns.update(labels)
+    idx = np.arange(len(decisions),dtype=np.int64)
+    columns.update(timestamp=(idx/FPS).astype('f'),frame_index=idx,episode_index=np.full_like(idx,episode),
+                   index=idx+base,task_index=np.zeros_like(idx))
+    features: dict[str,dict] = {k:dict(dtype=str(v.dtype),shape=list(v.shape[1:]) or [1],names=None)
+                               for k,v in columns.items()}
+    features['action']['names'] = [f'{10*i}ms.{name}' for i in range(10) for name in actuators]
+    features['observation.state']['names'] = ([f'{k}.{name}' for k in ('q','dq','tau') for name in JOINTS]
+        +[f'imu.{side}.{axis}' for side in ('pelvis','torso') for axis in
+          ('qw','qx','qy','qz','wx','wy','wz','ax','ay','az')]
+        +[f'touch.{side}.{j}' for side in ('left','right') for j in range(33)]
+        +[f'previous.{name}' for name in actuators])
+    return columns,features
+
+
+def write_rows(path,columns,features):
+    table = pa.Table.from_pydict({k:_numeric(v) for k,v in columns.items()},schema=_schema(features))
+    pq.write_table(table,path,compression='zstd',compression_level=9,use_byte_stream_split=True,use_dictionary=False)
+
+
 class Recording:
-    """MP4 or legacy embedded frames plus 1 kHz channels for the H2 policy."""
+    """100 Hz windows in standard Parquet; previous 1 kHz exports are read-only inputs."""
     def __init__(self,root: Path,episode: int=0):
         root = Path(root)
         info = json.loads((root/'meta/info.json').read_text())
@@ -143,27 +195,54 @@ class Recording:
             raise ValueError('Expected a Coforobo LeRobot v2.1 episode')
         with (root/'meta/coforobo.jsonl').open() as f:
             meta = next(json.loads(line) for i,line in enumerate(f) if i==episode)
-        if meta['episode_index']!=episode or meta['telemetry_hz']!=1000:
+        if meta['episode_index']!=episode:
             raise ValueError('Unexpected telemetry index')
         self.lag,self.rgb_lag = meta['lag_ms'],meta['rgb_lag_ms']
+        self.samples = meta['samples']
         self.file = pq.ParquetFile(data_path(root,episode))
-        table = pq.read_table(telemetry_path(root,episode))
-        def matrix(key):
-            column = table.column(key).combine_chunks()
-            return column.values.to_numpy().reshape(len(column),-1)
-        self.desired = matrix('desired')
-        self.channels = np.column_stack([matrix(k) for k in CHANNELS])
-        if len(self.desired)!=meta['samples'] or self.channels.shape!=(len(self.desired),221):
-            raise ValueError('Telemetry schema mismatch')
-        self.decisions = np.arange(self.rgb_lag,len(self.desired),STRIDE)[:self.file.metadata.num_rows]
+        self.decisions = np.arange(self.rgb_lag,self.samples,STRIDE)[:self.file.metadata.num_rows]
         if len(self.decisions)!=self.file.metadata.num_rows:
             raise ValueError('More frames than valid commands')
-        self.rgbd = DEPTH in info['features']
+        if 'observation.state_hf' in info['features']:
+            cols = ['observation.state','observation.state_hf','action']
+            if 'target.servo' in info['features']:
+                cols.append('target.servo')
+            table = self.file.read(columns=cols)
+            arrays = {key:np.asarray(table.column(key).to_pylist(),dtype='f') for key in cols}
+        else:
+            self.desired,self.channels = legacy_signals(root,episode)
+            arrays = signals.windows(self.channels,self.desired,self.decisions,self.lag,servo=True)
+        self.state = arrays['observation.state']
+        self.history = arrays['observation.state_hf']
+        self.actions = arrays['action'].reshape(-1,10,45)
+        self.servo = arrays.get('target.servo')
+        if self.history.shape!=(len(self.decisions),10,221) or self.state.shape!=(len(self.decisions),266):
+            raise ValueError('Invalid H2 state windows')
+        self.depth_key = SIM_DEPTH if SIM_DEPTH in info['features'] else DEPTH
+        self.has_depth = self.depth_key in info['features']
+        self.depth_source = meta.get('depth_source')
+        self.depth_encoding = meta.get('depth_encoding')
+        self.rgbd = self.has_depth and RIGHT not in info['features']
         self.tracks = {key:Decoder(video_path(root,key,episode),FPS,len(self.decisions))
                        for key,v in info['features'].items() if v['dtype']=='video'}
         self.ends = np.cumsum([self.file.metadata.row_group(i).num_rows for i in range(self.file.num_row_groups)])
         self._group = -1
         self._rows = None
+
+    def targets(self,i,*,servo=False):
+        if not 0<=i<len(self.decisions):
+            raise IndexError(i)
+        if servo:
+            if self.servo is None:
+                raise ValueError('No end-of-interval targets')
+            values = self.servo[i:i+3].reshape(-1,45)
+            times = self.decisions[i]+np.arange(19,300,20)
+        else:
+            values = self.actions[i:i+6].reshape(-1,45)[::2]
+            times = self.decisions[i]+np.arange(30)*20
+        ids = np.arange(len(times))
+        valid = (times<self.samples)&(ids<len(values))
+        return values[ids.clip(max=len(values)-1)],valid
 
     def _image(self,key,i):
         if not 0<=i<len(self.decisions):
@@ -184,8 +263,20 @@ class Recording:
     def rgb(self,i):
         return self._image(LEFT,i)
 
+    def depth_frame(self,i):
+        if not self.has_depth:
+            raise ValueError('This stereo recording has no depth track')
+        return unpack_depth(self._image(self.depth_key,i),self.depth_encoding)
+
     def depth(self):
-        return np.stack([unpack_depth(self._image(DEPTH,i)) for i in range(len(self.decisions))])
+        return np.stack([self.depth_frame(i) for i in range(len(self.decisions))])
+
+
+def legacy_signals(root,episode):
+    table = pq.read_table(telemetry_path(root,episode))
+    def matrix(k):
+        return table.column(k).combine_chunks().values.to_numpy().reshape(len(table),-1)
+    return matrix('desired'),np.column_stack([matrix(k) for k in CHANNELS])
 
 
 class Writer:
@@ -203,7 +294,14 @@ class Writer:
         with (self.meta/f'{name}.jsonl').open('a') as f:
             f.write(json.dumps(obj,allow_nan=False,separators=(',',':'))+'\n')
 
-    def add(self,values,desired,images,lag,rgb_lag,actuators,*,depth=None,source=None):
+    def add(self,values,desired,images,lag,rgb_lag,actuators,*,depth=None,source=None,
+            stereo_depth=False,depth_source=None,labels=None):
+        depth_key = SIM_DEPTH if depth_source=='simulator' else DEPTH
+        depth_encoding = None
+        if depth is not None:
+            depth_encoding = 'h264rgb-lossless-rg16le-bvalid'
+        if depth is None and (stereo_depth or depth_source is not None):
+            raise ValueError('Missing depth for requested camera schema')
         n = len(desired)
         ep = self.episodes
         if not (1<=lag<STRIDE and 1<=rgb_lag<STRIDE) or n<=rgb_lag:
@@ -221,27 +319,13 @@ class Writer:
         if length==0 or len(images)>(n+STRIDE-1)//STRIDE or (depth is not None and len(depth)!=len(images)):
             raise ValueError('Invalid exposure count')
         # A partial export may have fewer images than the full recorded telemetry.
-        prev = telemetry['desired'][ticks-1]
-        measured = np.maximum(0,ticks-lag)
-        state = np.column_stack([*(telemetry[k][measured] for k in CHANNELS),prev])
-        idx = np.arange(length,dtype=np.int64)
-        columns = {'observation.state':state,'action':telemetry['desired'][ticks],
-                   'timestamp':(idx/FPS).astype('f'),'frame_index':idx,'episode_index':np.full_like(idx,ep),
-                   'index':idx+self.frames,'task_index':np.zeros_like(idx)}
-        features: dict[str,dict] = {k:dict(dtype=str(v.dtype),shape=[int(v.size//length)],names=None)
-                    for k,v in columns.items()}
-        features['action']['names'] = list(actuators)
-        features['observation.state']['names'] = ([f'{k}.{name}' for k in ('q','dq','tau') for name in JOINTS]
-            +[f'imu.{side}.{axis}' for side in ('pelvis','torso') for axis in
-              ('qw','qx','qy','qz','wx','wy','wz','ax','ay','az')]
-            +[f'touch.{side}.{j}' for side in ('left','right') for j in range(33)]
-            +[f'previous.{name}' for name in actuators])
+        sensors = np.column_stack([telemetry[k] for k in CHANNELS])
+        columns,features = decision_data(sensors,telemetry['desired'],ticks,lag,ep,self.frames,actuators,
+                                        servo=depth is not None and not stereo_depth,labels=labels)
         path = data_path(self.root,ep)
-        aux = telemetry_path(self.root,ep)
-        for dest in (path,aux):
-            dest.parent.mkdir(exist_ok=True,parents=True)
-            if dest.exists():
-                raise FileExistsError(dest)
+        path.parent.mkdir(exist_ok=True,parents=True)
+        if path.exists():
+            raise FileExistsError(path)
         stats = {k:_stats(v) for k,v in columns.items()}
         moments = {}
         tracks = {}
@@ -249,11 +333,11 @@ class Writer:
             pool = stack.enter_context(ThreadPoolExecutor(max_workers=3))
             for start in range(0,length,32):
                 stop = min(length,start+32)
-                batch = list(pool.map(_images,((images[i],None if depth is None else depth[i])
+                batch = list(pool.map(_images,((images[i],None if depth is None else depth[i],depth is None or stereo_depth,depth_key)
                                                for i in range(start,stop))))
                 for key,(_,shape,_) in batch[0].items():
                     features[key] = dict(dtype='video',shape=list(shape),names=['height','width','channels'],
-                                         info=video_info(shape[1],shape[0],FPS,key==DEPTH))
+                                         info=video_info(shape[1],shape[0],FPS,key==depth_key))
                 if self.features is None:
                     self.features = features.copy()
                 if features!=self.features:
@@ -261,28 +345,30 @@ class Writer:
                 for key in batch[0]:
                     if key not in tracks:
                         tracks[key] = stack.enter_context(Encoder(video_path(self.root,key,ep),batch[0][key][1],
-                                                                  FPS,depth=key==DEPTH))
+                                                                  FPS,depth=key==depth_key))
                     for row in batch:
                         tracks[key].append(row[key][0])
                         moments.setdefault(key,[]).append(row[key][2])
-        table = pa.Table.from_pydict({k:_numeric(v) for k,v in columns.items()},schema=_schema(features))
-        pq.write_table(table,path,compression='zstd',use_dictionary=False)
+        write_rows(path,columns,features)
         stats.update({k:_image_stats(v) for k,v in moments.items()})
-        pq.write_table(pa.table({k:_numeric(v) for k,v in telemetry.items()}),aux,
-                       compression='zstd',use_dictionary=False,use_byte_stream_split=True)
         self._append('episodes',dict(episode_index=ep,tasks=[self.task],length=length))
         self._append('episodes_stats',dict(episode_index=ep,stats=stats))
         self._append('coforobo',dict(episode_index=ep,lag_ms=int(lag),rgb_lag_ms=int(rgb_lag),
-                    samples=n,source=source,telemetry_hz=1000,rgb_crf=CRF,gop=GOP,
-                    depth_encoding='h264rgb-lossless-rg16le-bvalid' if depth is not None else None))
+                    samples=n,source=source,telemetry_hz=100,action_hz=100,windows=10,rgb_crf=CRF,gop=GOP,
+                    depth_source=depth_source,depth_unit='mm' if depth is not None else None,
+                    depth_dtype='uint16' if depth is not None else None,
+                    depth_axis='optical_z' if depth is not None else None,
+                    depth_encoding=depth_encoding))
         self.frames += length
         self.episodes += 1
 
     def finish(self):
         if not self.episodes:
             raise ValueError('No episodes')
+        assert self.features is not None
+        tracks = sum(v['dtype']=='video' for v in self.features.values())
         _json(self.meta/'info.json',dict(codebase_version='v2.1',robot_type='unitree_h2_dex3',
-              total_episodes=self.episodes,total_frames=self.frames,total_tasks=1,total_videos=2*self.episodes,
+              total_episodes=self.episodes,total_frames=self.frames,total_tasks=1,total_videos=tracks*self.episodes,
               total_chunks=(self.episodes+CHUNK-1)//CHUNK,chunks_size=CHUNK,fps=FPS,
               splits={'train':f'0:{self.episodes}'},data_path=DATA_PATH,video_path=VIDEO_PATH,features=self.features))
         return self.root

@@ -217,6 +217,19 @@ class Eyes:
             images.append(rectify(g, develop(window, analog, rng)))
         return np.stack(images)
 
+    def simulator_depth_mm(self,qpos,height,dose,tick,particles=None):
+        """Export-only rectified Z for the preceding pair, without stereo estimation."""
+        from coforobo.perception.ground_truth import depth_mm
+        g = self.g
+        if self.warp is not None:
+            raw = self.warp.last_depth()
+        else:
+            raw, = self._render(qpos,height,dose,tick,'depth',particles)
+        inside = (g.truthx>=0)&(g.truthx<g.rw)&(g.truthy>=0)&(g.truthy<g.rh)
+        z = raw[g.truthy.clip(0,g.rh-1),g.truthx.clip(0,g.rw-1)]
+        far = self.model.stat.extent*self.model.vis.map.zfar
+        return depth_mm(np.where(inside & (z<far*(1.-1.e-6)),z*g.zscale,0.),np.inf)
+
     def truth(self, qpos: np.ndarray, height: np.ndarray, dose: float,
               tick: int) -> tuple[np.ndarray, np.ndarray]:
         """Evaluation only: rectified-frame z (m) and segmentation (geom id) of the left eye."""

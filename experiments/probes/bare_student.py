@@ -1,17 +1,16 @@
 """Export bare full-cycle episodes as causal student RGB-D observations.
 
 Student schema version bare-student-rgbd-1:
-- 1 kHz student proprioception/touch: q, dq, tau, imu, touch (221 flattened values).
-- 1 kHz action labels: desired 45 joint targets (not available to x except previous).
+- Per decision: 10 causal 100 Hz packets of 221 proprioceptive and tactile values.
+- 10 future targets in actuator order, flattened to 450 values; no 1 kHz sidecar.
 - 10 Hz rectified left fisheye RGB (JPEG Q96 4:4:4, 608x448) from h2-rgbd-1.
-- 10 Hz LAS2-H stereo depth in millimetres (uint16, 0 = invalid, 448x608) + mask
-  derived as depth_mm > 0; depth is computed from the full noisy stereo pair by
-  the frozen LAS2-H model with left-right consistency mask.
+- 10 Hz simulator optical Z in millimetres (uint16, 0 = no hit, 448x608).
+  Explicit disparity baselines are tagged separately.
 - Teacher-only fields from world.npz/packets.npz (qpos, qvel, fields, ctrl,
   nominal, forces, dose, observer estimates, speed, weights, ...) are excluded.
 
 The exporter renders from the recorded world qpos/fields/dose and never runs
-physics or uses simulator depth as input to the actor.
+physics. Simulator depth is privileged offline data, not a live sensor.
 """
 from __future__ import annotations
 
@@ -183,12 +182,16 @@ def stereo_batches(model, geometry, frame, count: int, workers: int, batch_size:
 
 
 def export_episode(episode: Path, dest: Path,
-                   las2_run: Callable[[np.ndarray, np.ndarray], np.ndarray],
+                   las2_run: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
                    *, frame_limit: int | None = None, shared: bool = False,
                    progress: bool = True, render_workers: int = 1, batch_size: int = 1,
-                   depth_source: str = 'las2-h') -> dict[str, Any]:
+                   depth_source: str | None = None) -> dict[str, Any]:
     """Export an RGB-D LeRobot v2.1 dataset and source receipt."""
     episode, dest = Path(episode), Path(dest)
+    if depth_source is None:
+        depth_source = 'simulator' if las2_run is None else 'las2-h'
+    if (depth_source=='simulator') != (las2_run is None) or (shared and las2_run is None):
+        raise ValueError('Do not mix ground truth and disparity estimation')
     if dest.exists():
         raise FileExistsError(dest)
     values, desired, meta = telemetry(episode)
@@ -217,7 +220,7 @@ def export_episode(episode: Path, dest: Path,
         if left.shape != (g.height, g.match, 3):
             raise ValueError(f'Unexpected stereo shape {left.shape}')
         if dense is None or valid is None:
-            assert right is not None
+            assert right is not None and las2_run is not None
             dense, valid = _las2_depth(las2_run, left, right, g)
         left_crop = left[:, g.margin:, :]
         disp = np.where(valid, dense, 0.)[:, g.margin:]
@@ -243,21 +246,39 @@ def export_episode(episode: Path, dest: Path,
         return eyes.pair(qpos[t], height, fill, t, meta['noise'], rng,
                          None if clouds is None else clouds[j])
 
-    with stereo_batches(model, g, render, len(ticks), render_workers, batch_size) as batches:
-        if batch_size == 1 and not shared:
-            for j, (left, right) in enumerate(batches):
-                consume(j, ticks[j], left[0], right[0])
-        else:
-            for left, dense, valid in depth_batches(batches, las2_run, shared=shared):
-                for k in range(len(left)):
-                    j = len(frame_ticks)
-                    consume(j, ticks[j], left[k], None, dense[k], valid[k])
+    if las2_run is None:
+        eyes = s.Eyes(model,g)
+        try:
+            for j,t in enumerate(ticks):
+                left = render(eyes,j)[0]
+                heights = fields[min(j,len(fields)-1)]
+                fill = float(dose[t-1]) if t else 0.
+                depths.append(eyes.simulator_depth_mm(qpos[t],heights,fill,t,None if clouds is None else clouds[j]))
+                rgb_chunks.append(_encode_rgb(left[:,g.margin:,:]))
+                frame_ticks.append(t)
+                if progress and (j==0 or (j+1)%50==0 or j+1==len(ticks)):
+                    print(f'{episode.name}: simulator depth {j+1}/{len(ticks)}',flush=True)
+        finally:
+            eyes.close()
+    else:
+        with stereo_batches(model, g, render, len(ticks), render_workers, batch_size) as batches:
+            if batch_size == 1 and not shared:
+                for j, (left, right) in enumerate(batches):
+                    consume(j, ticks[j], left[0], right[0])
+            else:
+                for left, dense, valid in depth_batches(batches, las2_run, shared=shared):
+                    for k in range(len(left)):
+                        j = len(frame_ticks)
+                        consume(j, ticks[j], left[k], None, dense[k], valid[k])
 
     dest.mkdir(parents=True, exist_ok=False)
     from coforobo.lerobot21 import Writer, checksum
+    from coforobo.telemetry import privileged
+    with np.load(episode/'world.npz') as world:
+        labels = privileged(world,domain,min(len(rgb_chunks),len(range(meta['rgb_lag'],len(desired),100))))
     writer = Writer(dest)
     actuators = [model.actuator(i).name for i in range(model.nu)]
-    writer.add(values,desired,rgb_chunks,meta['lag'],meta['rgb_lag'],actuators,depth=np.stack(depths),
+    writer.add(values,desired,rgb_chunks,meta['lag'],meta['rgb_lag'],actuators,depth=np.stack(depths),depth_source=depth_source,labels=labels,
                source=dict(episode=episode.name,seed=meta['seed'],result_sha256=_digest(episode/'result.json')))
     writer.finish()
     geometry = _clean(g.describe())
@@ -276,11 +297,12 @@ def export_episode(episode: Path, dest: Path,
         lag_ms=int(meta['lag']),
         dt=0.001,
         render_workers=int(render_workers),
-        las2_batch_size=int(batch_size),
+        las2_batch_size=int(batch_size) if las2_run is not None else 0,
         rgb_shape=[int(g.height), int(g.width), 3],
         depth_shape=[int(g.height), int(g.width)],
         depth_unit='mm',
-        rgb_encoding='av1-yuv420p-g2-crf30',depth_encoding='h264rgb-lossless-rg16le-bvalid',
+        rgb_encoding='av1-yuv420p-g2-crf30',
+        depth_encoding='h264rgb-lossless-rg16le-bvalid',
         depth_has_invalid_zero=True,
         geometry=geometry,
         noise=float(meta['noise']),
@@ -316,7 +338,6 @@ class StudentEpisode:
             if not record.rgbd:
                 raise ValueError('Expected RGB-D, not stereo')
             self.path = path
-            self.desired,self.channels = record.desired,record.channels
             self.decisions,self.lag,self.rgb_lag = record.decisions,record.lag,record.rgb_lag
             self.frame_tick = self.decisions-self.rgb_lag
             self.depth_mm = record.depth()
@@ -365,6 +386,12 @@ class StudentEpisode:
         t = int(self.decisions[i])
         history = np.maximum(0, t - self.lag - np.arange(HISTORY_STEPS - 1, -1, -1) * HISTORY_DT)
         rgb, depth, valid_depth = self.frame(i)
+        if self.recording is not None:
+            r = self.recording
+            x = dict(rgb=rgb,sensors=r.history[i].copy(),previous=r.state[i,-45:].copy())
+            if r.depth_source!='simulator':
+                x.update(depth=depth,depth_valid=valid_depth)
+            return x,*r.targets(i)
         x = dict(
             rgb=rgb,
             depth=depth,
@@ -383,13 +410,15 @@ def main() -> None:
     p.add_argument('episode', type=Path)
     p.add_argument('dest', type=Path)
     p.add_argument('--frame-limit', type=int, default=None)
+    p.add_argument('--sgbm-debug',action='store_true')
     args = p.parse_args()
 
     def sgbm(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-        return s.sgbm(a, b, margin=0)[:, :]  # local debug only; final export uses LAS2-H
+        return s.sgbm(a, b, margin=0)[:, :]  # explicit debug baseline only
 
-    print(json.dumps(export_episode(args.episode, args.dest, sgbm,
-                                    frame_limit=args.frame_limit,depth_source='sgbm-debug'), indent=2))
+    print(json.dumps(export_episode(args.episode,args.dest,sgbm if args.sgbm_debug else None,
+                                    frame_limit=args.frame_limit,
+                                    depth_source='sgbm-debug' if args.sgbm_debug else 'simulator'),indent=2))
 
 
 if __name__ == '__main__':

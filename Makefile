@@ -14,7 +14,7 @@ PROBE = out/contact_rl/v3_01/probe1
 
 .PHONY: help check lock lint typecheck h2-test wbc-test v3-test stereo-bench stereo-nets probe-data probe-train fisheye-preview
 help:
-	@echo "targets: lock lint typecheck check reference-test mcp-test lerobot21 h2-test wbc-test v3-test mjlab-install mjlab-test mjlab-check mjlab-parity mjlab41-check mjlab41-test mjlab41-parity mjlab41-record mjlab41-windows mjlab-continuous stereo-bench stereo-nets probe-data probe-train fisheye-preview replay-videos"
+	@echo "targets: lock lint typecheck check reference-test mcp-test lerobot21 lerobot21-depth h2-test wbc-test v3-test mjlab-install mjlab-test mjlab-check mjlab-parity mjlab41-check mjlab41-test mjlab41-parity mjlab41-record mjlab41-windows mjlab-continuous stereo-bench stereo-nets probe-data probe-train fisheye-preview replay-videos"
 
 # Replay only: simulator depth is never a policy input.
 DEMO ?= out/contact_rl/bare_01/turn2_official
@@ -81,14 +81,19 @@ v3-test:
 
 check: lock h2-test wbc-test v3-test mjlab-test
 
-.PHONY: reference-test mcp-test lerobot21
+.PHONY: reference-test mcp-test lerobot21 lerobot21-depth
 mcp-test:
 	$(PY) -m unittest -q mcp_flow.test_bare mcp_flow.test_teacher
 
-LEROBOT_ROOT ?= out/lerobot/h2-coffee-av1-v21
+LEROBOT_ROOT ?= out/lerobot/h2-coffee-windows-v21
 LEROBOT_INPUT ?= out/contact_rl
 lerobot21:
 	$(PY) -m coforobo.scripts.lerobot21 $(LEROBOT_ROOT) $(LEROBOT_INPUT)
+
+LEROBOT_STEREO ?= out/lerobot/h2-coffee-av1-v21
+LEROBOT_DEPTH ?= out/lerobot/h2-coffee-sim-depth-v21
+lerobot21-depth:
+	$(PY) -m coforobo.scripts.sim_depth $(LEROBOT_STEREO) $(LEROBOT_DEPTH) --archive $(LEROBOT_INPUT)
 
 reference-test:
 	$(MAKE) v3-test PY="$(REFERENCE)"

@@ -1,9 +1,8 @@
 """Export bare dataset episodes to causal student RGB-D observations on Modal L4.
 
 The exporter reads recorded trajectories from coforobo-bare:/bare_dataset_single_100,
-renders fisheye stereo (h2-rgbd-1) at 10 Hz, runs frozen LAS2-H in both directions
-for a left-right consistency mask, and writes compact student data under
-coforobo-bare:/bare_student_warp41_av1/episodes/<name>/{meta,data,videos,coforobo,info.json}.
+exports simulator optical Z at 10 Hz from the same exposure as the left RGB.
+The optional shared LAS2 comparison uses an isolated destination.
 """
 from __future__ import annotations
 
@@ -14,33 +13,39 @@ from pathlib import Path
 import modal
 
 from experiments.probes.modal_apps.las2 import load_las2
-from experiments.probes.modal_apps.warp_runtime import kernels, vision_runtime
+from experiments.probes.modal_apps.warp_runtime import kernels, runtime, vision_runtime
 
 app = modal.App('coforobo-bare-student')
 volume = modal.Volume.from_name('coforobo-bare', create_if_missing=True)
 SOURCE = '/data/bare_dataset_single_100/episodes'
-OUT_ROOT = '/data/bare_student_warp41_av1'
+OUT_ROOT = '/data/bare_sim_depth_warp41_av1'
+LAS_ROOT = '/data/bare_student_warp41_av1'
 
-image = (
-    vision_runtime().add_local_dir('coforobo', '/app/coforobo', ignore=['**/__pycache__/**'])
-    .add_local_dir('h2/src', '/app/h2/src', ignore=['**/__pycache__/**'])
-    .add_local_dir('experiments', '/app/experiments', ignore=['**/__pycache__/**'])
-    .add_local_dir('data/equipment', '/app/data/equipment')
-    .add_local_file('out/pickup.xml', '/app/out/pickup.xml')
-    .add_local_file('out/wbc_holder.xml', '/app/out/wbc_holder.xml')
-    .add_local_file('out/wbc_pickup_h2.xml', '/app/out/wbc_pickup_h2.xml')
-    .add_local_file('out/wbc_station.xml', '/app/out/wbc_station.xml')
-    .add_local_file('out/cycle/scene.xml', '/app/out/cycle/scene.xml')
-    .add_local_file('out/cycle/grind.xml', '/app/out/cycle/grind.xml')
-    .add_local_file('out/cycle/carry.npz', '/app/out/cycle/carry.npz')
-    .add_local_file('out/contact_rl/feedback/fusion.npz', '/app/out/contact_rl/feedback/fusion.npz')
-    .add_local_file('out/night/wrist_observer_v1.npz', '/app/out/night/wrist_observer_v1.npz')
-    .add_local_file('out/pickup/pickup_bc.npz', '/app/out/pickup/pickup_bc.npz')
-    .add_local_file('out/contact_rl/profiles_01/selected/left/policy.npz',
-                    '/app/out/contact_rl/profiles_01/selected/left/policy.npz')
-    .add_local_file('out/contact_rl/profiles_01/selected/right/policy.npz',
-                    '/app/out/contact_rl/profiles_01/selected/right/policy.npz')
-)
+def assets(base):
+    return (
+        base.add_local_dir('coforobo', '/app/coforobo', ignore=['**/__pycache__/**'])
+        .add_local_dir('h2/src', '/app/h2/src', ignore=['**/__pycache__/**'])
+        .add_local_dir('experiments', '/app/experiments', ignore=['**/__pycache__/**'])
+        .add_local_dir('data/equipment', '/app/data/equipment')
+        .add_local_file('out/pickup.xml', '/app/out/pickup.xml')
+        .add_local_file('out/wbc_holder.xml', '/app/out/wbc_holder.xml')
+        .add_local_file('out/wbc_pickup_h2.xml', '/app/out/wbc_pickup_h2.xml')
+        .add_local_file('out/wbc_station.xml', '/app/out/wbc_station.xml')
+        .add_local_file('out/cycle/scene.xml', '/app/out/cycle/scene.xml')
+        .add_local_file('out/cycle/grind.xml', '/app/out/cycle/grind.xml')
+        .add_local_file('out/cycle/carry.npz', '/app/out/cycle/carry.npz')
+        .add_local_file('out/contact_rl/feedback/fusion.npz', '/app/out/contact_rl/feedback/fusion.npz')
+        .add_local_file('out/night/wrist_observer_v1.npz', '/app/out/night/wrist_observer_v1.npz')
+        .add_local_file('out/pickup/pickup_bc.npz', '/app/out/pickup/pickup_bc.npz')
+        .add_local_file('out/contact_rl/profiles_01/selected/left/policy.npz',
+                        '/app/out/contact_rl/profiles_01/selected/left/policy.npz')
+        .add_local_file('out/contact_rl/profiles_01/selected/right/policy.npz',
+                        '/app/out/contact_rl/profiles_01/selected/right/policy.npz')
+    )
+
+
+image = assets(vision_runtime())
+sim_image = assets(runtime)
 
 
 def setup() -> None:
@@ -199,31 +204,32 @@ def smoke() -> dict:
                 mean=float(d.mean()), has_static=Path('/data/bare_dataset_single_100/episodes').exists())
 
 
-def cached_episode(dest: Path):
+def cached_episode(dest: Path, depth_source: str='simulator'):
     if not (dest / 'meta/info.json').is_file() or not (dest / 'data/chunk-000/episode_000000.parquet').is_file():
         return None
     try:
         info = json.loads((dest / 'info.json').read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return None
+    depth_key = 'privileged.depth_mm' if depth_source=='simulator' else 'observation.images.depth_mm'
     if not all((dest/'videos/chunk-000'/key/'episode_000000.mp4').is_file()
-               for key in ('observation.images.left','observation.images.depth_mm')):
+               for key in ('observation.images.left',depth_key)):
         return None
-    if (info.get('episode') == dest.name and info.get('data_sha256') and info.get('depth_source')=='las2-h'
+    if (info.get('episode') == dest.name and info.get('data_sha256') and info.get('depth_source')==depth_source
             and info.get('depth_encoding')=='h264rgb-lossless-rg16le-bvalid'
             and info.get('format')=='lerobot-v2.1' and info.get('renderer')=='warp' and info.get('sensor')=='cuda'):
         return info
     return None
 
 
-@app.function(image=image, cpu=0.25, memory=1024, volumes={'/data': volume}, timeout=180)
-def inventory(names: list[str], out_root: str) -> dict:
+@app.function(image=sim_image, cpu=0.25, memory=1024, volumes={'/data': volume}, timeout=180)
+def inventory(names: list[str], out_root: str, shared: bool=False) -> dict:
     """Resolve cache hits on CPU before scheduling any L4 containers."""
     volume.reload()
     root = Path(out_root) / 'episodes'
     hits = {}
     for name in names:
-        info = cached_episode(root / name)
+        info = cached_episode(root / name,'las2-h' if shared else 'simulator')
         if info is not None:
             hits[name] = dict(episode=name, status='cached', frames=info['frames'], seconds=info['seconds'])
         elif not (Path(SOURCE) / name / 'world.npz').is_file():
@@ -231,14 +237,15 @@ def inventory(names: list[str], out_root: str) -> dict:
     return hits
 
 
-@app.function(image=image, gpu='L4', cpu=2, memory=8192, timeout=600, max_containers=8, volumes={'/data': volume})
+@app.function(image=sim_image, gpu='L4', cpu=2, memory=8192, timeout=600, max_containers=2,
+              volumes={'/data': volume,'/warp-cache':kernels})
 def export_one(name: str, out_root: str = OUT_ROOT) -> dict:
     return _export(name, out_root, False)
 
 
 @app.function(image=image, gpu='L4', cpu=2, memory=8192, timeout=1200, max_containers=2,
               volumes={'/data': volume,'/warp-cache':kernels})
-def export_shared(name: str, out_root: str = OUT_ROOT) -> dict:
+def export_shared(name: str, out_root: str = LAS_ROOT) -> dict:
     return _export(name, out_root, True)
 
 
@@ -247,7 +254,7 @@ def _export(name, out_root, shared):
     from experiments.probes.bare_student import export_episode
     dest = Path(out_root) / 'episodes' / name
     if dest.exists():
-        info = cached_episode(dest)
+        info = cached_episode(dest,'las2-h' if shared else 'simulator')
         if info is not None:
             return dict(status='cached', episode=name, info=info)
         raise ValueError(f'Incompatible or incomplete cache; refusing to overwrite {dest}')
@@ -256,7 +263,7 @@ def _export(name, out_root, shared):
     cv2.setNumThreads(1)
     torch.set_num_threads(1)
     from experiments.probes.stereo_inference import shared_las2
-    run = shared_las2() if shared else load_las2('H')
+    run = shared_las2() if shared else None
     info = export_episode(Path(SOURCE) / name, dest, run, shared=shared, render_workers=1, batch_size=4)
     volume.commit()
     return dict(status='ok', episode=name, info=info)
@@ -265,7 +272,12 @@ def _export(name, out_root, shared):
 @app.local_entrypoint()
 def main(action: str = 'smoke', name: str = 'ep0000_s17950000_l0_f0',
          out_root: str = OUT_ROOT, batch: int = 8, limit: int = 0, shared: bool = False,
-         summary: str = 'out/contact_rl/bare_student_warp41_av1_summary.json') -> None:
+         summary: str = '') -> None:
+    if shared and out_root==OUT_ROOT:
+        out_root = LAS_ROOT
+    if not shared and out_root==LAS_ROOT:
+        raise ValueError('Refusing to mix simulator and stereo-derived depth')
+    summary = summary or f'out/contact_rl/{Path(out_root).name}_summary.json'
     if action == 'shared-bench':
         print(json.dumps(shared_bench.remote(), indent=2))
         return
@@ -296,7 +308,7 @@ def main(action: str = 'smoke', name: str = 'ep0000_s17950000_l0_f0',
 
     if batch < 1:
         raise ValueError('batch must be positive')
-    completed = inventory.remote(names, out_root)
+    completed = inventory.remote(names, out_root, shared)
     target = Path(summary)
     target.parent.mkdir(parents=True, exist_ok=True)
 

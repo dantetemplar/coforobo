@@ -147,6 +147,11 @@ class WarpStereo(CoffeeSurface):
             rgb = torch.stack([((packed>>i)&255).byte() for i in (16,8,0)],dim=-1)
             return rgb[self.order[:1] if kind else self.order]
 
+    def last_depth(self):
+        """Left optical Z from the same exposure as capture(), before sensor noise."""
+        with self.wp.ScopedDevice(self.device):
+            return self.rc.depth_data.numpy().reshape(self.shape)[self.order[0]].copy()
+
     def update_scene(self,data,*,camera):
         # RendererLike compatibility for H2 pinhole capture and lamp probes.
         self._eye = self.ids.index(data.model.camera(camera).id)
