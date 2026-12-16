@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 import mujoco as mj
 import numpy as np
 
+from coforobo.physics import SplitStep
 from coforobo.scene.cycle_scene import ROLLOUT, build
 from coforobo.scene.motion import plan
 from coforobo.types import ContactPair
@@ -50,6 +51,7 @@ class Cycle:
         self.model = model
         self.paths = paths
         self.data = mj.MjData(model)
+        self.physics = SplitStep()
         self.dt = model.opt.timestep
         # Actuator order differs from joint order, particularly in the hands.
         joints = model.actuator_trnid[:, 0]
@@ -72,7 +74,7 @@ class Cycle:
 
     def step(self, phase: str, target: np.ndarray) -> bool | str | None:
         m, d = self.model, self.data
-        mj.mj_step1(m, d)
+        self.physics.begin(m, d)
         desired = target[self.pos]
         speed = (desired - self.prev) / self.dt
         ctrl = self.command(desired, speed)
@@ -81,7 +83,7 @@ class Cycle:
         # Positions and contact forces belong to the beginning of this step.
         qpos, qvel = d.qpos.copy(), d.qvel.copy()
         travel = d.joint("travel").qpos.item()
-        mj.mj_step2(m, d)
+        self.physics.finish(m, d)
         if d.warning.number.any() or not np.isfinite(d.qpos).all():
             raise CycleError(f"Invalid simulation at {d.time:.3f}s")
         support, press = self.contacts(phase)

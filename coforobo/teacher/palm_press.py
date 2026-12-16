@@ -120,7 +120,7 @@ class Tamp(PressTeacher):
         self.execute('retreat', self.descend[::-1])
         self.execute('finish', np.tile(self.last, (500, 1)))
 
-    def press(self, limit=90., relax=.025, tuck=.09, unload=.005, lead=.35, gain=.024):
+    def press(self, limit=55., relax=.025, tuck=.09, unload=.005, lead=.35, gain=.024, plateau=45.):
         m, c = self.model, self.cell
         d, q = c.data, self.last.copy()
         nominal = mj.MjData(m)
@@ -148,7 +148,7 @@ class Tamp(PressTeacher):
             mj.mj_jac(m, nominal, jac[:3], jac[3:], tool.xpos, hand)
             lateral = -gain*(delta[:2]-normal[:2]*delta[2])
             heights.append(float(delta @ normal))
-            if not withdrawing and force > 50. and len(heights) >= 120 and np.ptp(heights[-120:]) < .00006:
+            if not withdrawing and force > plateau and len(heights) >= 120 and np.ptp(heights[-120:]) < .00006:
                 self.check('plateau')
                 self.stages['unload'] = self.tick
                 withdrawing = True

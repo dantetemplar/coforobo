@@ -7,6 +7,7 @@ import mujoco as mj
 import numpy as np
 from coforobo_h2 import drives
 
+from coforobo.physics import SplitStep
 from coforobo.policy.pickup_bc import place
 from coforobo.scene.replay_sensors import scene as legacy_scene
 
@@ -29,6 +30,7 @@ def audit(folder):
         drives.apply(model)
     place(model, initial['scene'][:3])
     data = mj.MjData(model)
+    physics = SplitStep()
     dofs = model.jnt_dofadr[model.actuator_trnid[:, 0]]
     data.qpos[:] = initial['qpos']
     tick = 0
@@ -46,12 +48,12 @@ def audit(folder):
             before = np.empty((len(commands), model.nq))
             for i, ctrl in enumerate(commands):
                 before[i] = data.qpos
-                mj.mj_step1(model, data)
+                physics.begin(model, data)
                 data.ctrl[:] = ctrl
                 data.qfrc_applied[:] = 0.
                 if official and tau_ff.shape[0] == len(commands):
                     data.qfrc_applied[dofs] = tau_ff[i]
-                mj.mj_step2(model, data)
+                physics.finish(model, data)
             # A forbidden contact aborts after integration but before the last judge sample.
             n = len(commands) - int(result['failure'] == 'Unexpected contact' and end == result['ticks'])
             if n:

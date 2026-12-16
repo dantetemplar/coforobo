@@ -11,6 +11,7 @@ from mujoco import rollout
 from scipy.spatial.transform import Rotation
 
 from coforobo.paths import ROOT
+from coforobo.physics import Worlds, backend
 from coforobo.scene import tool_geometry
 from coforobo.scene.pickup import SCENE
 from coforobo.scene.pickup_motion import OPEN
@@ -99,7 +100,9 @@ class Trials:
     def __init__(self, side: str, workers: int=5) -> None:
         self.side = side
         self.model = m = rig(side)
-        self.threads = [mj.MjData(m) for _ in range(workers)]
+        self.engine = backend()
+        self.worlds: Worlds | None = None
+        self.threads = [mj.MjData(m) for _ in range(workers)] if self.engine == 'native' else []
         self.open = np.array(OPEN if side == 'left' else RIGHT_OPEN)
         self.xyz = np.array([.38, .05, 1.065] if side == 'left' else [.425, -.075, 1.039])
         self.t = t = np.arange(1150)
@@ -145,7 +148,12 @@ class Trials:
                 extra[:, 960:1030, -6:-3] = np.broadcast_to(values, (n, 3))[:, None, :]
             commands = np.concatenate((commands, extra), axis=-1)
             spec |= int(mj.mjtState.mjSTATE_XFRC_APPLIED)
-        states, sensors = rollout.rollout(m, self.threads, state, commands, control_spec=spec)
+        if self.engine == 'mjlab':
+            if self.worlds is None or self.worlds.sim.num_envs != n:
+                self.worlds = Worlds(m, n)
+            states, sensors = self.worlds.rollout(state, commands)
+        else:
+            states, sensors = rollout.rollout(m, self.threads, state, commands, control_spec=spec)
         xyz = states[:, :, 11:14]-q[:, None, 10:13]
         tilt = 2*np.arcsin(np.linalg.norm(states[:, :, 15:17], axis=2).clip(0, 1))
         loads = np.linalg.norm(sensors.reshape(n, len(t), -1, 3), axis=3)

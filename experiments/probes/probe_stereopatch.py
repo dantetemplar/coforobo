@@ -27,7 +27,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = Path(__file__).resolve()
+ROOT = SCRIPT.parents[2] if len(SCRIPT.parents) > 2 else SCRIPT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 try:
@@ -75,8 +76,8 @@ def patch_positions(depth: torch.Tensor, mask: torch.Tensor, grid: Grid,
     den = F.interpolate(mask[:, None], size=(grid.height, grid.width), mode='area')[:, 0]
     dm = num / den.clamp_min(1e-6)
     valid = (den > 0.05).float()
-    ys = (torch.arange(grid.height, dtype=torch.float32) + 0.5) * height / grid.height
-    xs = (torch.arange(grid.width, dtype=torch.float32) + 0.5) * width / grid.width
+    ys = (torch.arange(grid.height, dtype=torch.float32, device=depth.device) + 0.5) * height / grid.height
+    xs = (torch.arange(grid.width, dtype=torch.float32, device=depth.device) + 0.5) * width / grid.width
     yy, xx = torch.meshgrid(ys, xs, indexing='ij')
     focal = float(geometry['focal_px'])
     cx, cy = float(geometry['cx']), float(geometry['cy'])

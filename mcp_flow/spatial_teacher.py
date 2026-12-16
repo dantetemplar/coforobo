@@ -28,6 +28,7 @@ def record(t, folder, failure, grip, press, clearance, release_holder, placement
         info['operator'] = operator
     save(folder/'initial.json', info)
     w = {k: np.asarray(v[:t.tick]) for k, v in c.trace.items() if v}
+    w.update(b.particle_log())
     w.update(fields=np.asarray(c.fields), end_qpos=c.data.qpos, end_qvel=c.data.qvel,
              spill=b.lost, final_surface=b.surface(), density=b.density,
              initial_height=b.initial, loose=b.h, dt=.001)

@@ -20,14 +20,18 @@ def evaluate(cell: BareCell, failure: str | None) -> JsonObject:
     from coforobo.env.bare import VERSION
     n = len(cell.trace['ctrl'])
     report: JsonObject = dict(tool=VERSION,samples=n,eligible=False,physical=False)
+    if cell.hybrid_coffee:
+        report['coffee_kg'] = cell.powder.mass_budget()
+    failure = failure or cell.coffee_fault
     if failure or not cell.return_tick or not cell.powder.bound:
         return dict(report,failure=failure or 'Incomplete')
     w = {k:np.asarray(v) for k,v in cell.trace.items()}
-    q = w['qpos']
+    # Last two free joints are identical with and without the floating base.
+    q = w['qpos'][:, -14:]
     anchor = cell.return_tick
-    basket = Rotation.from_quat(q[:,[57,58,59,56]])
-    tool = Rotation.from_quat(q[:,[64,65,66,63]])
-    z = q[:,55]-q[0,55]
+    basket = Rotation.from_quat(q[:,[4,5,6,3]])
+    tool = Rotation.from_quat(q[:,[11,12,13,10]])
+    z = q[:,2]-q[0,2]
     grip = w['grip_n'].min(1)>.5
     mat = w['mat_n']
     fork = w['fork_n']
@@ -39,7 +43,7 @@ def evaluate(cell: BareCell, failure: str | None) -> JsonObject:
     loaded = np.flatnonzero(w['dose']>0.)
     force = w['tool_forces'][:,2,2]
     active = np.flatnonzero(force>.5)
-    air = q[:,62]-q[0,62]
+    air = q[:,9]-q[0,9]
     carry = np.flatnonzero(air>.090)
     if not all(len(x) for x in (lift,seat,loaded,active,carry)):
         return dict(report,failure='Missing physical event')
@@ -62,7 +66,7 @@ def evaluate(cell: BareCell, failure: str | None) -> JsonObject:
     require(not w['handle_mat_n'][lift[0]:].any(),'Handle used as a prop')
     chute = np.array([.416,.265,1.190])
     chute[:2] += cell.domain.pose[3:]
-    seated = grip & level & (fork>.25) & (np.linalg.norm(q[:,53:56]-chute,axis=1)<.006)
+    seated = grip & level & (fork>.25) & (np.linalg.norm(q[:,0:3]-chute,axis=1)<.006)
     pressed = seated & (pad>.2) & (travel>=.004)
     require(dose>=79 and pressed[dose-79:dose+1].all() and pad.max()<=6. and travel.max()<=.008
             and not ((pad>.2)&~seated).any(),'Invalid button press')
@@ -71,7 +75,7 @@ def evaluate(cell: BareCell, failure: str | None) -> JsonObject:
     returned = slice(anchor-1500,anchor)
     require(w['steady'][returned].all() and (fork[returned]<.25).all() and (pad[returned]<.2).all()
             and (travel[returned]<.0005).all() and z[anchor-1]>=.11
-            and np.ptp(q[returned,53:56],axis=0).max()<=.006,'Unstable loaded return')
+            and np.ptp(q[returned,0:3],axis=0).max()<=.006,'Unstable loaded return')
     support = supported(w['base_n'],w['handle_mat_n'],w['grip_n'])
     require(support[turn-499:turn+1].all() and support[active].all() and support[-500:].all(),
             'Lost bottom support or grip')
@@ -86,7 +90,7 @@ def evaluate(cell: BareCell, failure: str | None) -> JsonObject:
             'Interrupted or incomplete coverage')
     require(share>.5 and 50.<force[peak]<115. and lateral[strong].max()<.25*force[peak],
             'Invalid palm load')
-    rel = basket.inv().apply(q[:,60:63]-q[:,53:56])
+    rel = basket.inv().apply(q[:,7:10]-q[:,0:3])
     offset = np.linalg.norm(rel[active,:2],axis=1)
     relative = basket.inv()*tool
     if not isinstance(relative, Rotation):
@@ -100,7 +104,7 @@ def evaluate(cell: BareCell, failure: str | None) -> JsonObject:
             (grasp[turn-99:turn+1]>.5).all() and (park[turn-99:turn+1]<.1).all() and
             (air[turn-99:turn+1]>.090).all(),'Unsupported tamper')
     require((park[-500:]>.5).all() and (grasp[-500:]<.1).all() and
-            np.linalg.norm(q[-1,60:62]-q[0,60:62])<.010 and tool.as_matrix()[-1,2,2]>.999,'Not parked')
+            np.linalg.norm(q[-1,7:9]-q[0,7:9])<.010 and tool.as_matrix()[-1,2,2]>.999,'Not parked')
     bed = cell.powder
     surface = bed.surface()
     raw_density = getattr(bed, "density", None)

@@ -100,12 +100,12 @@ class Operator(Lab):
         t = self.t
         c, b = t.cell, t.bed
         height = b.surface()
-        pair = self.eyes.frame(c.data.qpos, height, c.dose, t.tick)
+        pair = self.eyes.frame(c.data.qpos, height, c.dose, t.tick, b.particles())
         d = self.eyes.data
         if self.camera is None:
             self.camera = InspectionCamera(t.model, d)
             self.camera.renderer = SurfaceView(self.camera.renderer)
-        self.camera.renderer.set(t.model, height, c.dose, t.tick)
+        self.camera.renderer.set(t.model, height, c.dose, t.tick, b.particles())
         _, visible, _ = self.camera.render(d, pair, tick=t.tick)
         info = dict(next=t.stage, failure=t.error, wrists=poses(d), basket=object_pose(t.model, d),
                     tamper_mm=(d.body('tamper').xpos*1000).round(2).tolist(),

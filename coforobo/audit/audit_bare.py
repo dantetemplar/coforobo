@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import mujoco as mj
@@ -99,7 +99,7 @@ def physics(folder: Path, cfg: BareStation, m: mj.MjModel, bed: Bed, w: Trace,
     for key,v in c.trace.items():
         np.testing.assert_array_equal(v[:count],w[key])
     for key,v in dict(end_qpos=c.data.qpos,end_qvel=c.data.qvel,fields=c.fields,spill=c.powder.lost,
-                      final_surface=c.powder.surface()).items():
+                      final_surface=c.powder.surface(), **c.powder.particle_log()).items():
         np.testing.assert_array_equal(v,w[key])
     if c.return_tick!=anchor:
         raise ValueError('Different loaded return')
@@ -121,10 +121,13 @@ def check(root: Path,series: str,index: int,mode: str) -> JsonObject:
     report = load(folder/'result.json')
     seed = plan['seeds'][index]
     cfg = BareStation.draw(seed)
+    if 'coffee' not in info['domain']:
+        cfg = replace(cfg, coffee='columns')
+    domain = {'coffee': 'columns', **info['domain']}
     turn = bool(plan.get('turn',False))
     if (info['scope']!=('heel-free-turn' if turn else 'heel-free-prefix') or
             info['tool']!=VERSION or plan['tool']!=VERSION or
-            info['domain']!=json.loads(json.dumps(asdict(cfg))) or not plan['no_retries'] or
+            domain!=json.loads(json.dumps(asdict(cfg))) or not plan['no_retries'] or
             seed>=10**9 or len(set(plan['seeds']))!=len(plan['seeds']) or
             plan.get('camera')!=info.get('camera')):
         raise ValueError('Different domain or scope')

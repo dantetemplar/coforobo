@@ -14,8 +14,9 @@ def estimate(pair: StereoPair) -> tuple[np.ndarray, np.ndarray]:
         raise ValueError('Expected a rectified H2 stereo pair')
     gray = [cv2.cvtColor(x, cv2.COLOR_RGB2GRAY) for x in pair.rgb]
     matcher = cv2.StereoSGBM_create(minDisparity=0, numDisparities=MAX_DISPARITY, blockSize=5,
-                                    P1=8*3*5**2, P2=32*3*5**2, disp12MaxDiff=1, uniquenessRatio=0,
-                                    speckleWindowSize=100, speckleRange=2, mode=cv2.StereoSGBM_MODE_SGBM_3WAY)
+                                    P1=8*3*5**2, P2=32*3*5**2, disp12MaxDiff=1,
+                                    preFilterCap=63, uniquenessRatio=10, speckleWindowSize=100,
+                                    speckleRange=32, mode=cv2.StereoSGBM_MODE_SGBM_3WAY)
     dl = matcher.compute(gray[0], gray[1]).astype('f') / 16.
     dr = matcher.compute(gray[1][:, ::-1].copy(), gray[0][:, ::-1].copy()).astype('f')[:, ::-1] / 16.
     w = dl.shape[1]

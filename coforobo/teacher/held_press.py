@@ -21,7 +21,8 @@ class HeldCell(PressCell):
     travel = 0.
     response = 1.e-6
 
-    def step(self, target):
+    def step(self, phase, target=None):
+        target = phase if target is None else target
         self.nominal = target[self.pos]
         if self.support_n and self.trace['heel_n']:
             # Compensate for unload of the heel as the other arm takes weight.
@@ -52,6 +53,7 @@ class HeldTamp(Tamp):
             if self.error:
                 raise ValueError(self.error)
         self.place(*placement)
+        assert isinstance(self.cell, HeldCell)
         self.cell.support_n = 6.
 
     def place(self, x, y, yaw, sink, lead, radius=1.65):
@@ -126,6 +128,7 @@ class HeldTamp(Tamp):
             self.status('hold_'+key)
 
     def status(self, name):
+        assert isinstance(self.cell, HeldCell)
         t = self.cell.trace
         if len(t['grip_n']):
             q = self.cell.data.qpos

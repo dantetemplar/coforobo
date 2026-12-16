@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import mujoco as mj
 import numpy as np
 
 from coforobo.env.powder import BORE, LIP, XY, Batch, Powder
+
+if TYPE_CHECKING:
+    from coforobo.env.granules import Granules
 
 N = 32
 FLOOR = -.02535
@@ -31,6 +35,18 @@ ZONE = MIX.argmax(axis=1)
 
 class Bed(Powder):
     lip = LIP
+    grains: Granules | None = None
+    dose_kg: float = .018
+
+    def mass_budget(self) -> dict[str, float]:
+        """Kilograms at the latest material step. Referee only, never a robot sensor."""
+        air = 0. if self.grains is None else float(self.grains.weight.sum())
+        return dict(dispensed=self.dose_kg*self.fill, basket=self.dose_kg*float(self.h.sum())/self.capacity,
+                    airborne=self.dose_kg*air, spilled=self.dose_kg*self.lost)
+
+    def particles(self) -> np.ndarray | None:
+        """None selects the original renderer for archived column-only episodes."""
+        return self.grains.visible() if self.grains is not None else None
 
     def __init__(self, batch: Batch, *, peaks: bool = True) -> None:
         super().__init__(batch)
@@ -45,7 +61,15 @@ class Bed(Powder):
         self.stroke = np.ones(7)
         self.vel = np.zeros(3)
         self.flow = 0.
+        self.particle_frames: list[np.ndarray] = []
         self.bias = batch.slope*np.array([np.cos(batch.azimuth), np.sin(batch.azimuth)])
+
+    def particle_log(self) -> dict[str, np.ndarray]:
+        """Ragged particle exposures stored beside the 100 ms height snapshots."""
+        if not self.particle_frames:
+            return {}
+        return dict(particle_offsets=np.cumsum([0, *map(len, self.particle_frames)]),
+                    particles=np.concatenate(self.particle_frames))
 
     def install(self, spec: mj.MjSpec) -> None:
         super().install(spec)
@@ -79,33 +103,53 @@ class Bed(Powder):
 
     def transport(self, dose: float, offset: Sequence[float] | np.ndarray,
                   apparent: Sequence[float] | np.ndarray, agitation: float) -> None:
-        """One 10 ms finite-volume update. Offset and gravity are in the basket frame."""
+        """Direct deposition for column-only unit tests/archives. Live scenes use integrate()."""
         if self.bound or not self.fill <= dose <= 1:
             raise ValueError('Invalid deposition')
         if dose > self.fill:
-            # A broad plume peaked along the actual chute axis, with a batch-specific bias.
-            centre = np.asarray(offset)+self.bias
-            profile = np.exp(-np.sum((POINTS-centre)**2, axis=1)/(2*.026**2))
-            self.h += (dose-self.fill)*self.capacity*profile/profile.sum()
+            self.deposit(dose-self.fill, np.asarray(offset))
             self.fill = dose
-        # Gravity in the comoving frame: potential per unit g. Above repose gradient,
-        # finite volume flux moves loose grounds, never generates new material.
-        tilt = np.asarray(apparent[:2])/max(2., -apparent[2])
-        drive = POINTS @ tilt
+        self.relax(np.asarray(apparent), agitation)
+        self.update_heights()
+        self.check_balance(0.)
+
+    def deposit(self, fraction: float, offset: np.ndarray) -> None:
+        # Only captured material is spread; the kernel never pulls misses inside.
+        centre = offset+self.bias
+        profile = np.exp(-np.sum((POINTS-centre)**2, axis=1)/(2*.026**2))
+        self.h += fraction*self.capacity*profile/profile.sum()
+
+    def relax(self, apparent: np.ndarray, agitation: float, *,
+              angular: np.ndarray | None = None, passes: int = 4) -> np.ndarray:
+        """Conservative flux between columns. Return the loose volume leaving each rim cell."""
+        normal = max(2., -apparent[2])
+        drive = POINTS @ (apparent[:2]/normal)
         mobility = np.clip((agitation-.25)/1.8, 0., 1.)
         slope = .34-.30*mobility
-        for _ in range(4):
+        extra: float | np.ndarray = 0.
+        if angular is not None:
+            # Euler acceleration is non-conservative: evaluate it on edges,
+            # not as a scalar potential at cell centres.
+            extra = np.sum((angular[A]+angular[B])*(POINTS[B]-POINTS[A]), axis=1)/(2*normal)
+            slope = .46-.42*np.clip((agitation-.28)/.8, 0., 1.)
+        escaped = np.zeros(RIM.sum())
+        for _ in range(passes):
             phi = self.h-drive
-            delta = phi[A]-phi[B]
+            delta = phi[A]-phi[B]+extra
             flux = .19*np.sign(delta)*np.maximum(0., np.abs(delta)-DX*slope)
             flux = np.clip(flux, -.24*self.h[B], .24*self.h[A])
             self.h += np.bincount(B, flux, len(self.h))-np.bincount(A, flux, len(self.h))
             self.flow += float(np.abs(flux).sum()/self.capacity)
             spill = .22*np.maximum(0., self.h[RIM]+FLOOR-self.lip-DX*.5*slope)
             self.h[RIM] -= spill
-            self.lost += float(spill.sum()/self.capacity)
-        self.update_heights()
-        if not np.isfinite(self.h).all() or float(np.min(self.h)) < 0 or abs(self.h.sum()/self.capacity+self.lost-dose) > 1e-10:
+            escaped += spill
+            if angular is None:
+                self.lost += float(spill.sum()/self.capacity)
+        return escaped
+
+    def check_balance(self, airborne: float) -> None:
+        total = self.h.sum()/self.capacity+self.lost+airborne
+        if not np.isfinite(total) or float(np.min(self.h)) < 0 or abs(total-self.fill) > 1e-10:
             raise ValueError('Material conservation failure')
 
     def update_heights(self) -> None:
@@ -120,7 +164,12 @@ class Bed(Powder):
         self.stroke = np.maximum(.0001, self.initial-.0106)
 
     def integrate(self, tick: int, dose: float, xyz: np.ndarray, rotation: np.ndarray, chute: np.ndarray) -> None:
-        if tick % 10 or self.bound:
+        if tick % 10:
+            return
+        if self.grains is not None:
+            self.grains.step(self, dose, xyz, rotation, chute)
+            return
+        if self.bound:
             return
         if hasattr(self, 'last'):
             velocity = (xyz-self.last)*100

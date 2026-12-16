@@ -15,6 +15,7 @@ from coforobo.control.dex3 import Dex3Skin
 from coforobo.control.proprio import SensorBus
 from coforobo.env.powder import VERSION, Batch, Powder
 from coforobo.env.tamp_scene import assets, compact, scene, surface
+from coforobo.physics import SplitStep
 from coforobo.teacher.press_net import PERIOD, Release
 from coforobo.types import JsonObject, Trace
 
@@ -46,6 +47,7 @@ def verify(folder: Path, weights: Path | None = None) -> JsonObject:
         sensor, skin = SensorBus(model), Dex3Skin(model)
         begin, end = [info['stages_ms'][key] for key in ('press', 'brake')]
     data = mj.MjData(model)
+    physics = SplitStep()
     # Only the initial motor configuration is prescribed. Both tools and the base use reset values.
     data.qpos[7:52] = log['qpos'][0, 7:52]
     depth = fill = 0.
@@ -69,9 +71,9 @@ def verify(folder: Path, weights: Path | None = None) -> JsonObject:
                 decisions.append(scores)
                 if bool(scores.argmax()) != (i == end-1):
                     raise ValueError('Release decision mismatch')
-        mj.mj_step1(model, data)
+        physics.begin(model, data)
         data.ctrl[:] = control
-        mj.mj_step2(model, data)
+        physics.finish(model, data)
         if release and begin-1 <= i < end:
             sensor.latch(data.sensordata, skin.sample(data))
         loads = dict(tamp_n=0., base_n=0., heel_n=0., park_n=0.)

@@ -113,7 +113,7 @@ def evaluate(w,domain,failure,anchor):
     minimum = float(w['base_n'][-500:].min())
     drift = float(np.linalg.norm(q[-500:,53:56]-q[-1,53:56],axis=1).max()*1000)
     passed = (not failure and n==36300+domain.rgb_lag_ms and not gaps and minimum>.5 and
-              not w['handle_mat_n'][start:].any() and (-15.<yaw[-500:]).all() and (yaw[-500:]<-5.).all()
+              not w['handle_mat_n'][start:].any() and np.all(-15.<yaw[-500:]) and np.all(yaw[-500:]<-5.)
               and tilt[limit:].max()<=3. and after<before and w['spill']<=.02 and drift<.25)
     result.update(landed=bool(passed),bottom_min_last500_N=minimum,drift_mm=drift,grip_gaps_ms=gaps,
                   spread_mm=[before,after],tilt_end_deg=float(tilt[-1]),yaw_deg=float(yaw[-1]),

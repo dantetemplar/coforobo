@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
-import mujoco as mj
 import numpy as np
 
 from coforobo.scene.grind import CycleError
 from coforobo.scene.pickup import PickupCycle
+
+DOSE_MS = 3500
 
 
 class StationCycle(PickupCycle):
@@ -15,6 +16,30 @@ class StationCycle(PickupCycle):
     picked = False
     pressed_steps = 0
     fill_steps = 0
+    coffee_fault: str | None = None
+
+    @property
+    def hybrid_coffee(self) -> bool:
+        return False  # Original mechanics for legacy records.
+
+    def dispense(self, travel: float, pad: float, seated: bool, level: bool) -> str | None:
+        """The switch latches one dose. Placement is scored, not a flow valve."""
+        pressing = (self.hybrid_coffee or seated) and travel >= .004 and pad > .2
+        self.pressed_steps = self.pressed_steps+1 if pressing else 0
+        if (self.hybrid_coffee or seated) and (self.pressed_steps >= 80 or self.fill_steps):
+            self.fill_steps = min(DOSE_MS, self.fill_steps+1)
+        self.dose = self.fill_steps/DOSE_MS
+        fault = None
+        if pad > .2 and not seated:
+            fault = 'Button pressed without seated basket'
+        elif 0 < self.fill_steps < DOSE_MS and not seated:
+            fault = 'Interrupted dose'
+        elif self.fill_steps and not level:
+            fault = 'Tilted loaded basket'
+        if self.hybrid_coffee:
+            self.coffee_fault = self.coffee_fault or fault
+            return None
+        return fault
 
     def lost_grasp(self, grip: bool | np.ndarray, on_mat: bool, height: float) -> bool:
         return self.picked and (not grip or on_mat or height < .095)
@@ -27,7 +52,7 @@ class StationCycle(PickupCycle):
         else:
             goal_target = target
         m, d = self.model, self.data
-        mj.mj_step1(m, d)
+        self.physics.begin(m, d)
         goal = goal_target[self.pos]
         speed = (goal-self.prev)/self.dt
         d.ctrl[:] = np.clip(self.command(goal, speed), *m.actuator_ctrlrange.T)
@@ -40,7 +65,7 @@ class StationCycle(PickupCycle):
         self.prev = goal
         pos, vel = d.qpos.copy(), d.qvel.copy()
         travel = d.joint('travel').qpos.item()
-        mj.mj_step2(m, d)
+        self.physics.finish(m, d)
         if d.warning.number.any() or not np.isfinite(d.qpos).all():
             raise FloatingPointError('Invalid MuJoCo step')
         fork, pad = self.contacts('physical cycle')
@@ -53,11 +78,7 @@ class StationCycle(PickupCycle):
         height = xyz[2]-self.floor_z
         self.picked |= grip and not on_mat and level and height > .110 and fork < .25
         seated = self.picked and grip and level and aligned and fork > .25
-        pressing = seated and travel >= .004 and pad > .2
-        self.pressed_steps = self.pressed_steps + 1 if pressing else 0
-        if self.fill_steps < 3500 and seated and (self.pressed_steps >= 80 or self.fill_steps):
-            self.fill_steps += 1
-        self.dose = self.fill_steps/3500
+        coffee_error = self.dispense(travel, pad, bool(seated), bool(level))
         delta = xyz-d.geom('mat').xpos
         footprint = np.all(np.abs(delta[:2])+.043 <= m.geom('mat').size[:2])
         steady = footprint and .09 < delta[2] < .18 and level and np.abs(vel).max() < .015
@@ -69,14 +90,10 @@ class StationCycle(PickupCycle):
             return 'Lost grasp or dropped tool'
         if pad > 6. or travel > .008:
             return 'Button overload'
-        if pad > .2 and not seated:
-            return 'Button pressed without seated basket'
-        if 0 < self.fill_steps < 3500 and not seated:
-            return 'Interrupted dose'
-        if self.fill_steps and not level:
-            return 'Tilted loaded basket'
-        return None
+        return coffee_error
 
     def check(self) -> None:
-        if self.fill_steps != 3500:
+        if self.coffee_fault:
+            raise CycleError(self.coffee_fault)
+        if self.fill_steps != DOSE_MS:
             raise CycleError('Missing fixed dose')

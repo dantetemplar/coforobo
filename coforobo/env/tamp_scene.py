@@ -25,7 +25,7 @@ TOP, STROKE = .017, .0035
 
 
 def scene(pose: np.ndarray, *, powder: Powder | None = None, refined: bool = False,
-          configure: Callable[[mj.MjSpec], None] | None = None) -> mj.MjModel:
+          configure: Callable[[mj.MjSpec], None] | None = None, fixed: bool = False) -> mj.MjModel:
     spec = portafilter.build_spec()
     spec.body('tamper').pos[:2] = PARK
     # Rubber fingertips against wood. These approximate contact parameters are not hardware data.
@@ -56,10 +56,15 @@ def scene(pose: np.ndarray, *, powder: Powder | None = None, refined: bool = Fal
         install(spec)
     if configure is not None:
         configure(spec)
+    if fixed:
+        # Fixed torso for state-space expert training: remove the floating base
+        # completely, so inverse dynamics and position servos see a grounded robot.
+        spec.delete(spec.joint('floating_base_joint'))
     model = spec.compile()
     place(model, pose[:3])
     model.body('grinder').pos[:2] += pose[3:]
-    if (model.nq != 67 or model.neq or model.opt.timestep != .001 or
+    expected_nq = 60 if fixed else 67
+    if (model.nq != expected_nq or model.neq or model.opt.timestep != .001 or
             not np.allclose([model.body(b).mass.item() for b in ('basket', 'tamper')], [.380, .294])):
         raise ValueError('Unexpected tamping scene')
     if powder is None:
@@ -178,6 +183,9 @@ class TampCycle(StationCycle):
     def command(self, desired: np.ndarray, speed: np.ndarray) -> np.ndarray:
         return self.controller.command(self.bus.read(self.data.sensordata), desired, speed)
 
+    def _latch_feedback(self) -> None:
+        self.bus.latch(self.data.sensordata, self.skin.sample(self.data))
+
     def step(self, phase: str | np.ndarray, target: np.ndarray | None = None) -> str | bool | None:
         goal_target = phase if target is None else target
         if not isinstance(goal_target, np.ndarray):
@@ -187,7 +195,7 @@ class TampCycle(StationCycle):
         else:
             self.powder.apply(self.model, self.dose)
         problem = super().step(goal_target)
-        self.bus.latch(self.data.sensordata, self.skin.sample(self.data))
+        self._latch_feedback()
         if self.powder is None:
             if isinstance(self.compression, np.ndarray):
                 raise TypeError('Scalar compression required without powder')

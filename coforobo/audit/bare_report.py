@@ -23,7 +23,10 @@ def inspect(root: Path,series: str,i: int,seed: int,hashes: dict[str, str],turn:
     result = load(folder/'result.json')
     actor,physics = [load(root/f'{name}_{kind}.json') for kind in ('actor','physics')]
     world = digest(folder/'world.npz')
-    if (meta['weights']!=hashes or meta['domain']!=json.loads(json.dumps(asdict(cfg))) or
+    expected = json.loads(json.dumps(asdict(cfg)))
+    if 'coffee' not in meta['domain']:
+        del expected['coffee']
+    if (meta['weights']!=hashes or meta['domain']!=expected or
             meta['scope']!=('heel-free-turn' if turn else 'heel-free-prefix') or result['eligible'] or result['physical'] or
             result['seed']!=seed or result['tool']!=VERSION or result['queries']>(363 if turn else 282) or
             actor['observations']!=digest(folder/'observations.npz') or actor['weights']!=hashes or

@@ -9,6 +9,13 @@ requires-python = ">=3.12,<3.13"
 dependencies = ["mjlab==1.6.1", "wbc-mjlab==0.0.6", "warp-lang==1.14.0", "coforobo-h2"]
 
 [project.optional-dependencies]
+station = [
+    "av>=14",
+    "opencv-python-headless>=4.10",
+    "pyarrow>=18",
+    "scipy>=1.14",
+    "trimesh>=4.12,<5",
+]
 cpu = ["torch==2.12.1", "torchvision==0.27.1"]
 cu128 = ["torch==2.11.0", "torchvision==0.26.0"]
 feedback = [

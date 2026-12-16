@@ -23,7 +23,7 @@ from coforobo.util import save
 PROFILES = OUT/'contact_rl/profiles_01/selected'
 
 
-def distribute(model: mj.MjModel, start: np.ndarray, radius_mm: float, direction: np.ndarray) -> np.ndarray:
+def distribute(model: mj.MjModel, start: np.ndarray, radius_mm: float, direction: float) -> np.ndarray:
     """Windowed horizontal orbits without constraining or moving the actual tool."""
     data = mj.MjData(model)
     data.qpos[:] = start
@@ -84,7 +84,7 @@ class Teacher:
                 return
         raise CycleError('Missing motion block')
 
-    def act(self, kind: str, value: np.ndarray) -> None:
+    def act(self, kind: str, value: float) -> None:
         bounds = dict(pickup=(.9, 1.15), grind=(0., 600.), level=(-4., 4.), tamp=(7., 15.),
                       release=(.85, .97))
         if self.stage != kind or kind not in bounds or not bounds[kind][0] <= value <= bounds[kind][1]:
@@ -96,7 +96,7 @@ class Teacher:
             self.error = str(error)
             self.stage = 'failed'
 
-    def move(self, kind: str, value: np.ndarray) -> None:
+    def move(self, kind: str, value: float) -> None:
         c, m = self.cell, self.model
         if kind == 'pickup':
             self.execute(*self.first)
@@ -176,6 +176,7 @@ class Teacher:
         log.update(truth=np.array(c.domain.pose), dt=.001, interrupted=self.stage != 'done',
                    initial_height=self.bed.initial, end_qpos=c.data.qpos.copy(), end_qvel=c.data.qvel.copy(),
                    fields=np.array(c.fields), spill=self.bed.lost, loose=self.bed.h)
+        log.update(self.bed.particle_log())
         failure = self.error or (None if self.stage == 'done' else 'Incomplete episode')
         info = dict(environment=VERSION, domain=asdict(c.domain), source=source, mujoco=mj.__version__,
                     stages=self.stages, actions=self.actions, distribution=self.spread, status=self.stage,

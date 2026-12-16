@@ -50,6 +50,7 @@ def reproduce(folder,*,landed=False):
     if info.get('drives') == 'unitree_rl_lab':
         drives.sync_servo(m,c.controller.servo)
         if info.get('teacher_ff'):
+            assert legacy is not None
             c.controller.servo.enable_teacher_feedforward(*legacy)
     goal = initial.copy()
     with np.load(folder/'world.npz') as data:
@@ -77,6 +78,8 @@ def plan(m,last,actual,center,yaw,lean,steps,ms):
     goal = Rotation.from_euler('z',yaw-45,degrees=True)
     relative = att.inv().apply(mount.xpos-start)
     wrist = att.inv()*Rotation.from_matrix(mount.xmat.reshape(3,3))
+    if not isinstance(wrist, Rotation):
+        raise TypeError('Invalid wrist transform')
     interp = Slerp([0.,1.],Rotation.concatenate([att,goal]))
     poses = [last.copy()]
     bounds = m.actuator_ctrlrange[17:24].T
@@ -85,7 +88,10 @@ def plan(m,last,actual,center,yaw,lean,steps,ms):
         q = poses[-1].copy()
         q[21] = last[21]+u*(lean-last[21])
         point = start+u*(center-start)+rot.apply(relative)
-        result = ik(m,q,'left','left_hand_mount',point,(rot*wrist).as_matrix(),
+        orientation = rot*wrist
+        if not isinstance(orientation, Rotation):
+            raise TypeError('Invalid interpolated rotation')
+        result = ik(m,q,'left','left_hand_mount',point,orientation.as_matrix(),
                     bounds=bounds,orientation_weight=.11,seed_weight=.00015)
         poses.append(result)
     return smooth(poses,ms)
@@ -149,7 +155,7 @@ def run(folder,dest,lean=.115,sink_mm=.25,sigma=0.):
     end = len(c.trace['ctrl'])
     w = {k:np.asarray(v[start:end]) for k,v in c.trace.items()}
     with (dest/'world.npz').open('xb') as f:
-        np.savez_compressed(f,**w,nominal=[h[6] for h in c.controller.history[start:end]],
+        np.savez_compressed(f,allow_pickle=False,**w,nominal=[h[6] for h in c.controller.history[start:end]],
                             end_qpos=c.data.qpos,end_qvel=c.data.qvel)
     c.controller.history = c.controller.history[start:end]
     c.controller.save(dest/'packets.npz')

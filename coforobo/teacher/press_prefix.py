@@ -1,5 +1,8 @@
 """Physical development branch after the portafilter is safely on the mat."""
 
+import json
+from dataclasses import replace
+
 import mujoco as mj
 import numpy as np
 
@@ -14,6 +17,7 @@ from coforobo.teacher.press_data import STATE
 
 
 class PressTeacher(Teacher):
+    cell: PressCell
     plant = PressCell
 
     def prepare(self):
@@ -46,9 +50,19 @@ class PressTeacher(Teacher):
         c, b = self.cell, self.bed
         state = np.empty(mj.mj_stateSize(self.model, STATE))
         mj.mj_getState(self.model, c.data, state, STATE)
+        if not isinstance(c.domain, Station):
+            raise TypeError('Expected press station')
+        if b.grains is not None and len(b.grains.weight):
+            raise ValueError('Wait for the dose to settle before checkpointing')
+        previous = b.last if b.grains is None else b.grains.last
+        particles = {} if b.grains is None else dict(
+            rotation=b.grains.rotation, omega=b.grains.omega, tray=b.grains.tray,
+            rng=json.dumps(b.grains.rng.bit_generator.state), settled=np.asarray(b.grains.settled),
+            piles=np.array([(i, j, h) for (i, j), h in b.grains.piles.items()]))
         with (folder/'branch.npz').open('xb') as f:
             np.savez(f, seed=c.domain.seed, fork=c.domain.fork, last=self.last, state=state, h=b.h, lost=b.lost, vel=b.vel,
-                     previous=b.last, tick=self.tick, **{k: getattr(c.bus, k) for k in ('last_tau', 'last_acc', 'last_touch')})
+                     previous=previous, coffee=c.domain.coffee, tick=self.tick, allow_pickle=False,
+                     **particles, **{k: getattr(c.bus, k) for k in ('last_tau', 'last_acc', 'last_touch')})
         c.controller.history = c.controller.history[-400:]
         c.controller.save(folder/'recent.npz')
 
@@ -58,9 +72,16 @@ class PressTeacher(Teacher):
             s, recent = dict(src), dict(warm)
         if int(s['tick']) % 100:
             raise ValueError('Expect camera-aligned prefix')
-        self = cls(Station.draw(int(s['seed']), fork=str(s.get('fork', LEGACY))))
+        domain = Station.draw(int(s['seed']), fork=str(s.get('fork', LEGACY)))
+        self = cls(replace(domain, coffee=str(s.get('coffee', 'columns'))))
         c, b = self.cell, self.bed
         b.h, b.lost, b.vel, b.last, b.fill = s['h'], float(s['lost']), s['vel'], s['previous'], 1.
+        if b.grains is not None:
+            b.grains.last = b.last
+            b.grains.rotation, b.grains.omega, b.grains.tray = s['rotation'], s['omega'], s['tray']
+            b.grains.rng.bit_generator.state = json.loads(str(s['rng']))
+            b.grains.settled = s['settled'].tolist()
+            b.grains.piles = {(int(i), int(j)): h for i, j, h in s['piles']}
         b.update_heights()
         c.payload()
         mj.mj_setState(self.model, c.data, s['state'], STATE)

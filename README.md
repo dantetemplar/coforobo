@@ -94,13 +94,15 @@ no privileged inputs, and independent audits.
 
 - `h2/` — `coforobo-h2` package: H2 model, drives, stereo geometry, proprioception, assembly. Drives and pinned asset sources: [`h2/README.md`](h2/README.md).
 - `wbc/` — WBC-Mjlab task (`Wbc-H2-Coffee`).
-- `coforobo/env/` — physical cell/scenes: powder, bed, station, press, tamp, bare cell.
+- `coforobo/env/` — physical cell/scenes: station, press, tamp, bare cell, [hybrid coffee transport](journal/2026-12-16-hybrid-coffee.md).
 - `coforobo/control/` — low-level servo, proprioception, estimators, fusion, tactile/wrist policies.
 - `coforobo/perception/` — H2 fisheye/stereo models, RGB-D encoder, visual tracking.
 - `coforobo/rendering.py` — visible surface/eyes rendering shared by cameras and probes.
 - `coforobo/scene/` — robot/station assembly, tools, contact geometry and replays.
-- `coforobo/policy/` — learned policies/BC (`pickup_bc`).
+- `coforobo/policy/` — the target policy is the [multimodal Transformer with separate patch and robot tokens](journal/2026-12-16-dense-transformer.md) (`dense_student`); [earlier versions](journal/2026-12-16-scene-transformer.md). MotorField is for training and expert experiments only, not a deployment policy or fallback.
+- `experiments/student/` — [RGB-D BC and DAgger training](experiments/student/README.md), [servo-aligned student results](journal/2026-12-16-drive-student.md) , [stereo motor-field pickup and dosing](journal/2026-12-16-motor-field.md) and [full-cycle attempts](journal/2026-12-16-motor-field-cycle.md).
 - `coforobo/teacher/` — privileged teachers, IK references and label generation.
+- `coforobo/expert/` — [Stage 1b hybrid PPO teacher](journal/2026-12-15-hybrid-expert.md), fixed pelvis, training and DAgger labels only. [PPO 02 comparison](journal/2026-12-16-ppo02.md) and [contact residuals, recovery and aligned labels](journal/2026-12-16-contact-ppo03.md).
 - `coforobo/audit/` — protocols, replay, clearance/support/report checks, video.
 - `coforobo/{paths,util,config,dataset}.py` — paths, hashing/json helpers, task constants, IL dataset.
 - `coforobo/tests/` — core tests, including architecture guards.
@@ -126,3 +128,5 @@ COFOROBO_ROBOT=h2 MUJOCO_GL=egl .venv/bin/python -m unittest -v mcp_flow.test_te
 ```
 
 GPU training runs on Modal; local tests run in `.venv`, WBC in `wbc/.venv`. (The old `accel/` was removed.)
+
+For the isolated mjlab + MuJoCo Warp 4.1 station runtime, see [physics parity and version selection](docs/mjlab-warp.md).

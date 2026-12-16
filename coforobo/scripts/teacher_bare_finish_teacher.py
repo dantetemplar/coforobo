@@ -9,7 +9,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('folder', type=Path)
     p.add_argument('dest', type=Path)
-    p.add_argument('--yaw-end', type=float, default=25.)
+    p.add_argument('--yaw-end', type=float, default=65.)
     run(**vars(p.parse_args()))
 
 

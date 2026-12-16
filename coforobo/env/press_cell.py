@@ -3,16 +3,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Self
 
 import mujoco as mj
 import numpy as np
 
 from coforobo.env.bed import FLOOR, POINTS, ZONE, Bed
 from coforobo.env.cell import Cell, Domain
+from coforobo.env.granules import Granules
 from coforobo.env.powder import Batch
 from coforobo.scene.tools import portafilter as pf
-from coforobo.types import ContactPair
+from coforobo.types import ContactPair, JsonObject
 
 VERSION = 'palm-press-2'
 FIRST = 'palm-press-1'
@@ -94,6 +96,13 @@ class ZoneBed(Bed):
 
 class Grounds(ZoneBed):
     """812 yielding columns, seven normal-force nodes; only touched columns can settle."""
+
+    def __init__(self, batch: Batch, *, dose: float = DOSE, bulk: float | None = None,
+                 hybrid: bool = True, avalanche: bool = True) -> None:
+        super().__init__(batch, dose=dose, bulk=bulk)
+        if hybrid:
+            self.grains = Granules(R, dose/self.bulk, avalanche=avalanche)
+
     def surface(self) -> np.ndarray:
         ceiling = (self.initial-FLOOR-self.depth)[ZONE]
         return FLOOR+np.minimum(self.h, ceiling) if self.bound else FLOOR+self.h
@@ -111,7 +120,8 @@ class Grounds(ZoneBed):
             raise ValueError('Insufficient deposition')
         self.bound = True
         stress = forces/PATCH_AREA
-        ratio = self.h/(self.surface()-FLOOR)
+        height = self.surface()-FLOOR
+        ratio = np.divide(self.h, height, out=np.ones_like(height), where=height > 0)
         cell_stress = self.batch.hardness*(900.+1300.*np.expm1(5.*(ratio-1.)))
         resisting = np.bincount(ZONE, cell_stress*(ratio > 1.))/np.bincount(ZONE)
         plastic = .001*np.maximum(stress-resisting, 0.)/6500.
@@ -123,6 +133,20 @@ class Grounds(ZoneBed):
 
 @dataclass(frozen=True)
 class Station(Domain):
+    coffee: str = 'hybrid-2'
+
+    @classmethod
+    def from_record(cls, domain: JsonObject) -> Self:
+        # Unmarked episodes predate free flight. Do not silently reinterpret
+        # old demonstrations or audits using different payloads and contacts.
+        version = domain.get('coffee', 'columns')
+        if version not in ('columns', 'hybrid-1', 'hybrid-2'):
+            raise ValueError('Unknown coffee model')
+        return replace(super().from_record(domain), coffee=version)
+
+    def material(self) -> Grounds:
+        return Grounds(self.batch, hybrid=self.coffee != 'columns', avalanche=self.coffee == 'hybrid-2')
+
     def configure(self, spec: mj.MjSpec) -> None:
         super().configure(spec)
         # Firmer 4 mm tamping mat: the generic 20 ms solver setting allowed
@@ -150,10 +174,7 @@ class Station(Domain):
             m.uservert = (part.vertices*.001).ravel()
             m.userface = part.faces.ravel()
 
-        wall = pf.ring([(26.8, -26), (27.5, -26), (28.3, -25), (30, -22), (30, -3.4),
-                        (34, -3.4), (35, -2.5), (34, -1.5), (30, -1.5), (29.5, -2),
-                        (29.5, -21.8), (27.8, -24.8), (26.8, -25.35)])
-        mesh('basket_wall', wall)
+        mesh('basket_wall', pf.ring(pf.BASKET_WALL))
         holder = pf.parts()['holder'].copy()
         holder.vertices[:, 2] = -21+(holder.vertices[:, 2]+18)*17.6/28
         mesh('holder', holder)
@@ -173,8 +194,8 @@ class Station(Domain):
                 g.pos[:] = [radius*np.cos(a), radius*np.sin(a), (low+high)/2]
                 g.size[:] = [(outer-inner)/2, radius*.132, (high-low)/2]
 
-    def build(self, *, material: Bed | None = None) -> tuple[mj.MjModel, Bed]:
-        return super().build(material=Grounds(self.batch) if material is None else material)
+    def build(self, *, material: Bed | None = None, fixed: bool = False) -> tuple[mj.MjModel, Bed]:
+        return super().build(material=self.material() if material is None else material, fixed=fixed)
 
 
 class PressCell(Cell):

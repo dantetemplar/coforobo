@@ -28,7 +28,12 @@ def object_pose(model, data):
     """One fixed object frame, not the robot hand or a proposed grasp."""
     basket = data.body('basket')
     # The MJCF handle is diagonal in body coordinates. Choose a meaningful local +X.
-    x, y = -model.geom('heel').pos[:2]
+    try:
+        x, y = -model.geom('heel').pos[:2]
+    except KeyError:
+        # Heel-free portafilter: local +X points from handle end to basket.
+        from coforobo.scene.tools import portafilter as pf
+        x, y = -pf.ALONG[:2]
     local = Rotation.from_euler('z', np.arctan2(y, x)).as_matrix()
     rotation = basket.xmat.reshape(3, 3) @ local
     angles = Rotation.from_matrix(rotation).as_euler('ZYX', degrees=True)

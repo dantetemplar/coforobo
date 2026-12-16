@@ -1,0 +1,184 @@
+# Station physics: mjlab + MuJoCo Warp
+
+The default remains native MuJoCo for historical rollouts, checkpoints and audits.
+`COFOROBO_SIM=mjlab` selects Warp explicitly. An unavailable or unsupported runtime
+is an error, not a silent fallback. The underlying scene, robot, actuators, sensor
+order, time step, torque compensation, contact judge and coffee rules are shared.
+
+## Reproduction
+
+Run from the repository root with the usual H2 assets and prepared pickup model:
+
+```sh
+make mjlab-install       # wbc/.venv, CPU, station dependencies
+make mjlab-check         # pinned 3.11 comparison, including the floating balance gate
+make mjlab41-check       # 4.1 comparison, same controls and thresholds
+make mjlab41-test        # split steps, resets, forces, bed changes, balance, camera calibration
+make mjlab41-parity      # mechanical tests including the hand tool rig
+```
+
+`mjlab==1.6.1` declares `mujoco~=3.11.0` and `mujoco-warp~=3.11.0`.
+The 4.1 check uses `uv run --project wbc --no-sync --with-requirements wbc/warp41.txt`:
+a temporary overlay, **not** a supported upstream version combination. The WBC
+lock and root reference environment are not replaced. To test a project module:
+
+```sh
+COFOROBO_SIM=mjlab COFOROBO_DEVICE=cpu COFOROBO_ROBOT=h2 MUJOCO_GL=egl \
+  uv run --project wbc --no-sync --with-requirements wbc/warp41.txt \
+  python -m coforobo.scripts.mjlab_check --worlds 2 --ticks 100 --balance
+```
+
+Use `MJLAB_DEVICE=cuda:0` on both `make mjlab-install` and a subsequent Make target
+for a CUDA-enabled PyTorch install. The table below is CPU **physics** only. The
+separate L4 camera benchmark does not establish CUDA physics parity.
+
+## Observed CPU results
+
+Each comparison uses native MuJoCo of the same version as its reference. The
+floating test uses seed 17823006, 250 stationary 1 ms controls, last 50 samples.
+The fixed-base comparison uses seed 17950000, 2 worlds and 100 identical 1 ms
+commands. The sensor maximum is across heterogeneous raw channels.
+
+| Metric | mjlab + MJWarp 3.11.0 / Warp 1.14.0 | mjlab + MJWarp 4.1.0 / Warp 1.20.1 |
+|---|---:|---:|
+| Missing handle support samples | 6 / 50 | 0 / 50 |
+| Minimum handle normal force (N) | 0 | 0.36055 |
+| Mean mat load (N), expected 3.7278 | 3.73147 | 3.72712 |
+| Maximum basket position component difference (mm) | 0.11083 | 0.000437 |
+| Maximum raw sensor difference | 9.81 (fixed pelvis IMU) | 0.0000738 |
+| Maximum difference between identical worlds | 0 | 0 |
+
+`make mjlab-parity` intentionally runs the same unmodified contact assertions on
+3.11; `test_free_balance` detects its intermittent loss of support. No averaging of
+contact forces or changes to geometry or tolerances were used to pass on 4.1.
+
+## Integration boundary
+
+- `coforobo.physics.Worlds` runs independent worlds under `mjlab.sim.Simulation`
+  with device-resident state and actuator controls, optionally external wrenches.
+  The grasp rig uses this path. It assumes fixed material properties during replay.
+- `SplitStep` runs Warp step1/step2 around the existing 1 kHz controller. It mirrors
+  observations, forces and contacts to MjData, updates payload and geometry, and
+  rebuilds the collision pairs on changes to pressure node activation. This is a
+  compatibility path, not fully device-resident control or batched coffee transport.
+- Warp 4.1 stores rotations as quaternions. The bridge reconstructs host matrices
+  before control. Its host export omits the solver's internal island index tables:
+  the 4.1 exporter can address stale rows after contact counts change. The solver's
+  own data and collision/force buffers are not modified. Host consumers requiring
+  island diagnostics must not use this mirror.
+- `experiments/student/warp_camera.py` uses mjlab buffers in the selected runtime.
+  The camera is for empty-basket offline replay; dynamic coffee rendering and
+  native audit archives are not migrated by this switch.
+
+## GPU replay and phase checks
+
+```sh
+make mjlab41-record      # replay turn2_official + finish2y65 with native MuJoCo
+make mjlab41-windows     # same nine snapshots on local mjlab/Warp
+# Paid calls in the selected workspace (one L4, persistent compiled kernel cache):
+PYTHONPATH=. modal run --detach experiments/probes/modal_apps/mjlab_check.py
+PYTHONPATH=. modal run --detach experiments/probes/modal_apps/mjlab_check.py --action windows
+PYTHONPATH=. modal run --detach experiments/probes/modal_apps/mjlab_check.py --action suite --deterministic
+```
+
+The batch probe holds a **fixed pelvis** for 100 ticks, with identical commands
+across worlds. Rates include the rollout's reset, control transfer and host state
+and sensor export, not camera capture or policy inference. At 16 worlds the
+renderer reads the same Warp arrays, checks camera isolation by changing just
+one head joint by 0.1 rad, then restores it. This is a separate measurement.
+
+The window probe uses the **floating** archived teacher, not a closed-loop
+student. Native playback checks the original applied controls and positions.
+Each 100 ms window independently restores pose, velocity, solver warm start,
+material and dose state. It then verifies the native reconstruction, dispatches
+identical controls and feed-forward torque at device precision, checks the
+actual uploaded basket mass each tick and stops at the original physical guard.
+For early stops compare both trajectories only over their common prefix.
+The archive uses the column model, not the later airborne-granule model.
+
+A successful Modal call only means that a report was produced. Inspect each
+window's `passed`, `steps` and `failure` fields. A zero-load finger with no Warp
+contacts and a negative `native_distance_um` indicates native narrowphase sees
+penetration on the same reported transforms. Do not mask this discrepancy by
+changing the force threshold. Results live in `out/mjlab/`, including
+`physics41_gpu.json`, `windows41_gpu.json` and `suite41_gpu_det.json`.
+
+### Measured on NVIDIA L4, CUDA graphs, 4.1.0
+
+| Worlds | Aggregate world-steps/s | Simulated seconds per wall second per world |
+|---:|---:|---:|
+| 16 | 14,797 | 0.925 |
+| 32 | 29,228 | 0.913 |
+| 64 | 55,043 | 0.860 |
+| 128 | 105,758 | 0.826 |
+| 256 | 178,725 | 0.698 |
+
+These rates are for 100-step fixed-base replays, not the host-controlled
+split-step path. Cold compilation and initialization took 368 s. At batch 16
+rendering alone took 0.208 ms per world for 256×192. Changing only world 0's
+head pitch altered 56.2% of its depth pixels by more than 1 mm, left the other
+15 worlds unchanged, and restoring the joint restored the depth buffer exactly.
+
+The nine 100-tick control windows are **not** a continuous rollout. Eight reached
+the end on the L4. At press onset, tick 30 of the window, the thumb load fell
+from the reference 12.31 N to 0 and the unmodified grasp guard stopped playback.
+The independently restored peak-pressure window still reached 50.857 N vs
+50.855 N native. This is not a successful full press. Three windows stopped on
+the CPU version of Warp (fill, tamper carry and press onset). On those CPU stops,
+MuJoCo reported 6–12 micrometres of penetration for a finger–handle pair absent
+from the Warp contact list. Raising CCD iterations from 35 to 80 did not resolve it.
+
+Full determinism (contacts, constraint ordering, atomics) needs much larger solver
+scratch space. At 256 worlds the Warp 4.1 sparse solver requested a 3,063,710,975
+element dimension, beyond its signed int32 bound. The deterministic probe therefore
+uses 16 worlds. It gave 626 world-steps/s and identical replicas but still lost
+the left thumb at the same tick in the press-onset window. Native narrowphase
+on the Warp transforms measured −11.38 µm between the left thumb and sleeve_11;
+Warp reported zero contacts for that pair. No tolerance or force threshold is relaxed.
+
+## Experimental finger contact patches
+
+Only the left thumb and index distal contact hulls are modified, not the visible
+mesh, body mass, inertia, fingertip friction, contact dimensionality, handle or
+controller. `coforobo/scene/finger_caps.py` clips a 60 µm cap from each affected
+convex segment and adds inscribed balls. The second variant connects neighboring
+thumb sites along the pad with capsules of the smaller end radius. The endpoint
+balls fit inside the original hull, so by convexity the entire capsule fits too.
+Tests check containment and the maximum recession against the original convex
+colliders, not against the nonconvex visual triangles.
+
+The local cap normals were chosen from turn2 contact positions. Turn3 is a second
+development trajectory, not a held-out task acceptance set. The capsule variant
+was motivated by a gap between adjacent spheres on turn3. Original models and
+archive replay remain unchanged. The experimental class is `CapStation`, not
+`BareStation`.
+
+```sh
+# Generate snapshots using the original geometry. Repeat with --case 3.
+COFOROBO_ROBOT=h2 MUJOCO_GL=egl .venv/bin/python -m coforobo.scripts.mjlab_windows --record --case 2
+# Compare the two simulation engines with matching candidate geometry.
+COFOROBO_SIM=mjlab COFOROBO_DEVICE=cpu COFOROBO_ROBOT=h2 MUJOCO_GL=egl \
+  uv run --project wbc --no-sync --with-requirements wbc/warp41.txt python \
+  -m coforobo.scripts.mjlab_windows --case 2 --pad-radius 2 --capsules
+# Paid GPU probe, both development trajectories in one container.
+PYTHONPATH=. modal run --detach experiments/probes/modal_apps/mjlab_check.py \
+  --action windows --case 0 --pad-radius 2 --capsules
+# Native continuous feedback replay, not a Warp rollout. Repeat with --case 3.
+COFOROBO_ROBOT=h2 MUJOCO_GL=egl .venv/bin/python -m coforobo.scripts.mjlab_windows \
+  --continuous --case 2 --pad-radius 2 --capsules
+```
+
+Omit `--capsules` for spheres, or omit both pad options for the original hulls.
+Window reports compare candidate Warp to candidate native, with the separate
+`candidate` block measuring native changes relative to the archived geometry.
+If the candidate fails native playback, no Warp result is claimed for that window.
+Independent 100 ms restores can pass even if the continuous trajectory fails.
+
+With the 2 mm nominal radius, thumb capsules and index spheres passed all 18
+windows on both Warp CPU and L4. The largest short-window basket deviation
+between candidate Warp GPU and candidate native was 0.038 mm. The reference
+native geometry passed both continuous nominal replays. With spheres alone
+neither completed; with the capsule variant turn3 completed (59,552 ticks) but
+turn2 hit the rim (tamper_base / rim_22) at 48.959 s. This is a regression,
+so the experimental profile is not enabled by default. These continuous tests
+use native feedback replay, not an end-to-end Warp run or autonomous policy.

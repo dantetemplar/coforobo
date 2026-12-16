@@ -68,6 +68,7 @@ def probe(root,folder,dest):
         stream.clear()
     c.controller.history.clear()
     c.fields.clear()
+    c.powder.particle_frames.clear()
     results = []
     lo,hi = model.actuator_ctrlrange.T
     for j,mm in enumerate(PROBES):
@@ -94,7 +95,7 @@ def probe(root,folder,dest):
             for k in KEYS:
                 np.testing.assert_array_equal(w[k],ref[k][START:])
         with (dest/f'{j}.npz').open('xb') as f:
-            np.savez_compressed(f,**w,nominal=path[:n])
+            np.savez_compressed(f,allow_pickle=False,**w,nominal=path[:n])
         fork = w['fork_n']
         row = dict(mm=mm,samples=n,failure=failure,peak_N=float(fork.max()),
                    min_final_N=float(fork[-500:].min()),min_digit_N=float(w['grip_n'].min()),

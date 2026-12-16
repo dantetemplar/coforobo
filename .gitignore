@@ -5,6 +5,7 @@ data/
 out/
 /modal
 /modal.txt
+/modal-*.txt
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/

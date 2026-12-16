@@ -160,5 +160,5 @@ def collect(root,dest,index,incline,yaw,raise_mm,side=0.,down=0.,margin=0.):
                   limit_error=float(np.maximum(left-hi,lo-left).max()))
     print(report,flush=True)
     with (dest/'labels.npz').open('xb') as f:
-        np.savez_compressed(f,**arrays)
+        np.savez_compressed(f,allow_pickle=False,**arrays)
     save(dest/'fit.json',report)

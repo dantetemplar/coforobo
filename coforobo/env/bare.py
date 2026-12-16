@@ -73,8 +73,8 @@ class BareStation(Station):
             raise ValueError('Not a heel-free recording')
         return super().from_record(domain)
 
-    def build(self, *, material: Bed | None = None) -> tuple[mj.MjModel, Bed]:
-        model,bed = super().build(material=material)
+    def build(self, *, material: Bed | None = None, fixed: bool = False) -> tuple[mj.MjModel, Bed]:
+        model,bed = super().build(material=material, fixed=fixed)
         start = model.joint('portafilter').qposadr.item()
         model.qpos0[start:start+7] = rest_pose(model)
         return model,bed
@@ -100,9 +100,7 @@ class BareCell(Cell):
             raise ValueError('Wrong station type')
         Cycle.__init__(self,model,{'init':lambda _:initial},initial_path='init')
         self.domain,self.powder = domain,bed
-        self.controller = Controller()
-        self.controller.servo.observer = self.controller.fusion = TampFusion()
-        self.bus,self.skin = SensorBus(model),Dex3Skin(model)
+        self._init_feedback(model)
         self.compression = bed.depth
         self.names = [group(model.geom(i).name) for i in range(model.ngeom)]
         self.rails = {model.geom(k).id for k in ('fork','fork_b')}
@@ -123,6 +121,11 @@ class BareCell(Cell):
         self.floor_z = model.qpos0[model.joint('portafilter').qposadr.item()+2]
         mat = model.geom('mat')
         self.level_z = mat.pos[2]+mat.size[2]+model.geom('basket_base').size[1]-model.geom('basket_base').pos[2]
+
+    def _init_feedback(self, model: mj.MjModel) -> None:
+        self.controller = Controller()
+        self.controller.servo.observer = self.controller.fusion = TampFusion()
+        self.bus,self.skin = SensorBus(model),Dex3Skin(model)
 
     def lost_grasp(self,grip: bool | np.ndarray,on_mat: bool,height: float) -> bool:
         if self.returned:
@@ -212,3 +215,10 @@ class BareEnv(Environment):
     domain_type = BareStation
     plant = BareCell
     horizon = 70000
+
+    def evaluate(self) -> JsonObject:
+        # The old Cell evaluator requires a heel and a fixed compression stroke.
+        from coforobo.audit.bare_score import evaluate
+        assert isinstance(self._cell, BareCell)
+        result = evaluate(self._cell, str(self.failure) if self.failure else None)
+        return dict(result, task_success=result['physical'], spill_fraction=self._cell.powder.lost)

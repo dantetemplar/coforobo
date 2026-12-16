@@ -137,9 +137,9 @@ class Domain:
                     quat=[np.cos(a/2), 0., 0., np.sin(a/2)], density=0., rgba=[0., 0., 0., 0.],
                     contype=2, conaffinity=1)
 
-    def build(self, *, material: Bed | None = None) -> tuple[mj.MjModel, Bed]:
+    def build(self, *, material: Bed | None = None, fixed: bool = False) -> tuple[mj.MjModel, Bed]:
         bed = Bed(self.batch, peaks=self.peaks) if material is None else material
-        m = scene(np.array(self.pose), powder=bed, refined=True, configure=self.configure)
+        m = scene(np.array(self.pose), powder=bed, refined=True, configure=self.configure, fixed=fixed)
         for j in range(m.ngeom):
             g = m.geom(j)
             if g.name.startswith('wood_'):
@@ -156,7 +156,8 @@ class Domain:
         m.mat('walnut').rgba[:3] *= self.tint
         m.geom('handle').rgba[:3] *= self.tint
         m.geom('counter').rgba[:3] *= self.tint[::-1]
-        if not np.allclose(m.qpos0[60:62], self.park):
+        tamper = m.joint('tamper_free').qposadr.item()
+        if not np.allclose(m.qpos0[tamper:tamper+2], self.park):
             raise ValueError('Invalid free tamper reset')
         return m, bed
 
@@ -178,11 +179,24 @@ class Cell(TampCycle):
         self.ipos0 = model.body('basket').ipos.copy()
         self.inertia0 = model.body('basket').inertia.copy()
 
+    @property
+    def hybrid_coffee(self) -> bool:
+        return self.powder.grains is not None
+
     def payload(self) -> None:
         # A co-moving load, not a scale or reward. Centre/inertia lumped about the basket axis.
         body = self.model.body('basket')
-        mass = .018*(self.powder.fill-self.powder.lost)
-        delta = np.array([0., 0., -.006])-self.ipos0
+        bed = self.powder
+        mass = .018*(bed.fill-bed.lost)
+        centre = np.array([0., 0., -.006])
+        if bed.grains is not None:
+            from coforobo.env.bed import FLOOR, POINTS
+            amount = bed.h.sum()
+            mass = bed.dose_kg*amount/bed.capacity
+            if amount:
+                centre[:2] = bed.h @ POINTS/amount
+                centre[2] = (FLOOR+bed.h @ bed.surface()/amount)/2
+        delta = centre-self.ipos0
         body.mass[0] = self.mass0+mass
         body.ipos[:] = self.ipos0+delta*(mass/(mass+self.mass0))
         body.inertia[:] = self.inertia0 + mass*np.array([.00031, .00031, .00042]) + (
@@ -217,6 +231,9 @@ class Cell(TampCycle):
                 self.data.xfrc_applied[self.model.body(name).id, :2] = (fx, fy) if t == start else 0.
         if t % 100 == 0:
             self.fields.append(self.powder.surface().copy())
+            particles = self.powder.particles()
+            if particles is not None:
+                self.powder.particle_frames.append(particles)
         problem = super().step(goal_target)
         if isinstance(problem, bool):
             problem = None if not problem else 'Step failed'
@@ -228,5 +245,7 @@ class Cell(TampCycle):
         if (t+1) % 10 == 0 and self.dose:
             self.payload()
         if self.powder.lost > .02:
-            return 'Spilled over 2% of loose dose'
+            if not self.hybrid_coffee:
+                return 'Spilled over 2% of loose dose'
+            self.coffee_fault = self.coffee_fault or 'Spilled over 2% of loose dose'
         return problem

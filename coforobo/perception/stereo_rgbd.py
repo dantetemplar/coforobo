@@ -12,6 +12,8 @@ stereo_bench). The renderer depth buffer is produced only by
 """
 from __future__ import annotations
 
+import os
+
 import cv2
 import mujoco as mj
 import numpy as np
@@ -108,12 +110,9 @@ def develop(window: np.ndarray, analog: float, rng: np.random.Generator) -> np.n
     h, w = window.shape[:2]
     if window.dtype != np.uint8 or h % 2 or w % 2 or not fe.GAIN[0] <= analog <= fe.GAIN[1]:
         raise ValueError('Unexpected sensor window')
-    lin = fe._LUT[window]
     raw = np.empty((h, w), 'f')
-    raw[0::2, 0::2] = lin[0::2, 0::2, 0]
-    raw[0::2, 1::2] = lin[0::2, 1::2, 1]
-    raw[1::2, 0::2] = lin[1::2, 0::2, 1]
-    raw[1::2, 1::2] = lin[1::2, 1::2, 2]
+    for i, j in ((0, 0), (0, 1), (1, 0), (1, 1)):
+        raw[i::2, j::2] = fe._LUT[window[i::2, j::2, i+j]]
     electrons = np.minimum(rng.poisson(raw*(fe.WHITE/analog)).astype('f'), fe.FULL_WELL)
     electrons += rng.standard_normal(raw.shape, dtype=np.float32)*fe.READ
     dn = np.clip(np.rint(electrons*analog*4095/fe.FULL_WELL), 0, 4095).astype(np.uint16)
@@ -146,12 +145,16 @@ class Eyes:
         self.quats = np.array(quats)
         vis = model.vis.global_
         vis.offwidth, vis.offheight = max(vis.offwidth, self.g.rw), max(vis.offheight, self.g.rh)
+        self.sensor = None
+        if os.environ.get('COFOROBO_SENSOR') == 'cuda':
+            from coforobo.perception.stereo_torch import TensorSensor
+            self.sensor = TensorSensor(self.g)
         self.view = SurfaceView(mj.Renderer(model, height=self.g.rh, width=self.g.rw))
 
     def _render(self, qpos: np.ndarray, height: np.ndarray, dose: float, tick: int,
-                kind: str | None = None) -> list[np.ndarray]:
+                kind: str | None = None, particles: np.ndarray | None = None) -> list[np.ndarray]:
         m, g = self.model, self.g
-        self.view.set(m, height, dose, tick)
+        self.view.set(m, height, dose, tick, particles)
         saved = m.cam_quat[self.ids].copy(), m.cam_fovy[self.ids].copy()
         r = self.view.renderer
         try:
@@ -175,12 +178,15 @@ class Eyes:
         return out
 
     def pair(self, qpos: np.ndarray, height: np.ndarray, dose: float, tick: int, noise: float,
-             rng: np.random.Generator) -> np.ndarray:
+             rng: np.random.Generator, particles: np.ndarray | None = None) -> np.ndarray:
         """Rectified left and right over the matching grid (width + margin)."""
         g = self.g
         analog = fe.gain(noise)
+        raw = self._render(qpos, height, dose, tick, particles=particles)
+        if self.sensor is not None:
+            return self.sensor.pair(raw, analog, rng)
         images = []
-        for radiance in self._render(qpos, height, dose, tick):
+        for radiance in raw:
             window = cv2.remap(radiance, g.renderx, g.rendery, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
             images.append(rectify(g, develop(window, analog, rng)))
         return np.stack(images)
@@ -209,8 +215,9 @@ def sgbm(left: np.ndarray, right: np.ndarray, block: int = 5,
     """
     def matcher() -> cv2.StereoSGBM:
         return cv2.StereoSGBM_create(minDisparity=0, numDisparities=MAX_DISPARITY, blockSize=block,  # ty: ignore[missing-attribute]
-                                     P1=8*3*block**2, P2=32*3*block**2, disp12MaxDiff=1, uniquenessRatio=5,
-                                     speckleWindowSize=100, speckleRange=2, mode=cv2.StereoSGBM_MODE_SGBM_3WAY)
+                                     P1=8*3*block**2, P2=32*3*block**2, disp12MaxDiff=1,
+                                     preFilterCap=63, uniquenessRatio=10, speckleWindowSize=100,
+                                     speckleRange=32, mode=cv2.StereoSGBM_MODE_SGBM_3WAY)
     gl, gr = [cv2.cvtColor(x, cv2.COLOR_RGB2GRAY) for x in (left, right)]
     dl = matcher().compute(gl, gr).astype('f')/16
     dr = matcher().compute(gr[:, ::-1].copy(), gl[:, ::-1].copy()).astype('f')[:, ::-1]/16

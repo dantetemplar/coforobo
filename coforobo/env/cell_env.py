@@ -7,7 +7,6 @@ from collections import deque
 from types import TracebackType
 from typing import Self
 
-import mujoco as mj
 import numpy as np
 
 from coforobo.dataset import CHANNELS, distort, pack, unpack
@@ -45,7 +44,7 @@ class Environment:
         c, t = self._cell, self._tick
         cfg = c.domain
         if t % 100 == 0:
-            rgb = self._eyes.frame(c.data.qpos, c.powder.surface(), c.dose, t).rgb
+            rgb = self._eyes.frame(c.data.qpos, c.powder.surface(), c.dose, t, c.powder.particles()).rgb
             self._pending = unpack(pack(rgb, cfg.noise, self._rng))
         else:
             self._eyes.data.qpos[:] = c.data.qpos
@@ -55,7 +54,7 @@ class Environment:
         # explicitly latches tau, accelerometers and pressure from the last step.
         scratch = self._eyes.data
         scratch.qvel[:] = c.data.qvel
-        mj.mj_step1(c.model, scratch)
+        c.physics.begin(c.model, scratch)
         p = c.bus.read(scratch.sensordata)
         values = {k: getattr(p, k)[None].astype('f') for k in CHANNELS}
         distort(values, cfg.noise, self._rng)
@@ -101,8 +100,9 @@ class Environment:
 
         from coforobo.audit.cell_score import assess
         c, n = self._cell, self._tick
-        if self.failure or not c.return_tick or not c.powder.bound:
-            return dict(task_success=False, eligible=False, samples=n, failure=self.failure or 'Incomplete')
+        if self.failure or c.coffee_fault or not c.return_tick or not c.powder.bound:
+            return dict(task_success=False, eligible=False, samples=n,
+                        failure=self.failure or c.coffee_fault or 'Incomplete')
         world: JsonObject = {k: np.asarray(v) for k, v in c.trace.items()}
         world.update(dt=.001, interrupted=False, truth=np.asarray(c.domain.pose), initial_height=c.powder.initial,
                      loose=c.powder.h, spill=c.powder.lost, fields=np.asarray(c.fields))

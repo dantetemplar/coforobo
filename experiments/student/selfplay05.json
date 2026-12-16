@@ -1,0 +1,32 @@
+{
+  "train_start": 1427000000,
+  "train_count": 400,
+  "final": [
+    1428000000,
+    1428000001,
+    1428000002,
+    1428000003,
+    1428000004,
+    1428000005,
+    1428000006,
+    1428000007,
+    1428000008,
+    1428000009,
+    1428000010,
+    1428000011,
+    1428000012,
+    1428000013,
+    1428000014,
+    1428000015,
+    1428000016,
+    1428000017,
+    1428000018,
+    1428000019
+  ],
+  "selection": "validation passes (9 columns scenes); keep field04 unless strictly better",
+  "validation2": [1427000400, 200],
+  "cycle_final": [1429000000, 1429000001, 1429000002, 1429000003, 1429000004, 1429000005, 1429000006, 1429000007, 1429000008, 1429000009, 1429000010, 1429000011, 1429000012, 1429000013, 1429000014, 1429000015, 1429000016, 1429000017, 1429000018, 1429000019],
+  "cycle_note": "Full 61 s cycle with bare_score.evaluate. Fixed before any full-cycle run; validation is the 9 columns val representatives.",
+  "validation2_note": "Added after the 9-scene validation tied 7/9 vs 7/9, before any final run. Paired comparison on 200 unseen hybrid-2 scenes from the training range; never used to fit. Choose field05 only if it passes more scenes.",
+  "note": "final seeds are disjoint from all earlier evaluation seeds and from the self-play training range"
+}

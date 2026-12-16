@@ -1,0 +1,32 @@
+{
+  "task": "pickup, transfer, seating, button and complete dose; no tamping",
+  "horizon_ms": 20000,
+  "models": {
+    "field02": "5201434dcdbdf0827ebe345e1e6a32c053f33dcd1e6984a08c2c950f0bd4790e",
+    "field03": "244e9170ac70b9ee43c01c73e67a9386b45b8f3edc4cd6951befffa42bbdee1e",
+    "field04": "11ee2b1ea1766426e9d9ad307735036ef7bf7ec1ca6acc420fb90091db91913c"
+  },
+  "selection": "most validation passes, ties in listed order",
+  "fresh": [
+    1426200000,
+    1426200001,
+    1426200002,
+    1426200003,
+    1426200004,
+    1426200005,
+    1426200006,
+    1426200007,
+    1426200008,
+    1426200009,
+    1426200010,
+    1426200011,
+    1426200012,
+    1426200013,
+    1426200014,
+    1426200015,
+    1426200016,
+    1426200017,
+    1426200018,
+    1426200019
+  ]
+}

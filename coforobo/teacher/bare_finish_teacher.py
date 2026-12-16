@@ -41,7 +41,7 @@ class Continuation(Tamp):
             print(key,self.tick,self.cell.trace['base_n'][-1],flush=True)
 
 
-def run(folder,dest,yaw_end=25.):
+def run(folder,dest,yaw_end=65.):
     meta = load(folder/'initial.json')
     if meta['scope']!='heel-free-turn' or not load(folder/'result.json')['landed']:
         raise ValueError('No supported source landing')
@@ -66,7 +66,7 @@ def run(folder,dest,yaw_end=25.):
     if len(commands):
         np.testing.assert_allclose(commands[:,14:31],np.broadcast_to(teacher.held,(len(commands),17)),rtol=0.,atol=1.e-12)
     with (dest/'world.npz').open('xb') as f:
-        np.savez_compressed(f,**w,nominal=commands,end_qpos=cell.data.qpos,end_qvel=cell.data.qvel,
+        np.savez_compressed(f,allow_pickle=False,**w,nominal=commands,end_qpos=cell.data.qpos,end_qvel=cell.data.qvel,
                             spill=cell.powder.lost,final_surface=cell.powder.surface())
     report = dict(autonomous=False,scope='teacher only',seed=cell.domain.seed,exact=start,samples=end-start,
                   stages=teacher.stages,failure=failure,diagnosis=evaluate(cell,failure))

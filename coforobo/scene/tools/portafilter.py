@@ -25,6 +25,15 @@ from . import tamper
 
 EQUIPMENT = DATA / "equipment"
 
+# Shallow 18 g basket, (radius, z) in mm. The mesh, coffee renderer and
+# diagnostic cross-section must agree on the shoulder and screen radii.
+SHOULDER = (29.5, -21.8)
+SCREEN_EDGE = (26.8, -25.35)
+BASKET_WALL = ((26.8, -26.), (27.5, -26.), (28.3, -25.), (30., -22.),
+               (30., -3.4), (34., -3.4), (35., -2.5), (34., -1.5),
+               (30., -1.5), (29.5, -2.), SHOULDER, (27.8, -24.8),
+               SCREEN_EDGE)
+
 
 class HiddenGeom(TypedDict):
     contype: int
