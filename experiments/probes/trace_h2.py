@@ -162,6 +162,8 @@ def decoder_input(token,history,q,dq,omega,gravity,previous):
 
 def follow(m,enc,dec,qref,fps,*,seconds,token_log=None):
     """Robot and ground only. No coffee equipment, grasp or task score."""
+    from coforobo.physics import SplitStep
+    physics = SplitStep()
     free = m.nq==52
     pos,vel = addresses(m)
     data,ref = mj.MjData(m),mj.MjData(m)
@@ -209,7 +211,8 @@ def follow(m,enc,dec,qref,fps,*,seconds,token_log=None):
         data.ctrl[:] = ctrl.clip(*m.actuator_ctrlrange.T)
         saturation += int((ctrl!=data.ctrl).any() or (action!=previous).any())
         for _ in range(20):
-            mj.mj_step(m,data)
+            physics.begin(m,data)
+            physics.finish(m,data)
             if data.warning.number.any() or not np.isfinite(data.qpos).all():
                 raise FloatingPointError('Invalid simulation')
             if collision is None:

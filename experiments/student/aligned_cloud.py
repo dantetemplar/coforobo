@@ -21,7 +21,7 @@ OUT = Path('out/student03')
 DEST = ROOT/'aligned03'
 
 
-@app.function(image=gpu,cpu=1,memory=6144,volumes=mounts,max_containers=36,timeout=460,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1,memory=6144,volumes=mounts,max_containers=2,timeout=900,retries=0)
 def generate(name: str,index: int,weights: bytes):
     import numpy as np
     import torch
@@ -65,7 +65,7 @@ def generate(name: str,index: int,weights: bytes):
         return row
 
 
-@app.function(image=gpu,cpu=1,memory=5120,volumes=vision_mounts,max_containers=12,timeout=280,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1,memory=5120,volumes=vision_mounts,max_containers=2,timeout=900,retries=0)
 def check(name: str,stride: int,delayed: bool=False):
     import numpy as np
 

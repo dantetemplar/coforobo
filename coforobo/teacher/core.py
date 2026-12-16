@@ -179,6 +179,7 @@ class Teacher:
         log.update(self.bed.particle_log())
         failure = self.error or (None if self.stage == 'done' else 'Incomplete episode')
         info = dict(environment=VERSION, domain=asdict(c.domain), source=source, mujoco=mj.__version__,
+                    physics=c.physics.provenance(),
                     stages=self.stages, actions=self.actions, distribution=self.spread, status=self.stage,
                     settle_mm=self.settle_mm,
                     scene=list(c.domain.pose), batch=asdict(c.domain.batch), return_tick=c.return_tick)

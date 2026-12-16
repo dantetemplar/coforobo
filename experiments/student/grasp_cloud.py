@@ -69,7 +69,7 @@ def extended(name,receipt):
     return name,buf.getvalue()
 
 
-@app.function(image=gpu,cpu=1,memory=4608,volumes=mounts,max_containers=20,timeout=900,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1,memory=4608,volumes=mounts,max_containers=2,timeout=900,retries=0)
 def trial(name,weights,blind,limit):
     import hashlib
     import tempfile

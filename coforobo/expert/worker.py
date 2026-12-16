@@ -54,32 +54,44 @@ class WindowEnv(ExpertEnv):
         return self.reset(**kwargs)[1]
 
 
-def worker(conn, ref_path: str, env_cfg_dict: dict, contact=None) -> None:
-    def make(path):
-        if contact:
-            from coforobo.expert.contact import ContactEnv
-            return ContactEnv(path,EnvConfig(**env_cfg_dict),**contact)
-        return WindowEnv(path, EnvConfig(**env_cfg_dict))
+class ExpertSession:
+    """One resettable station, shared by local CUDA and spawned CPU workers."""
+    def __init__(self, path, config, contact=None):
+        self.config = EnvConfig(**config)
+        self.contact = contact
+        self.open(path)
 
+    def open(self, path):
+        if self.contact:
+            from coforobo.expert.contact import ContactEnv
+            self.env = ContactEnv(path,self.config,**self.contact)
+        else:
+            self.env = WindowEnv(path,self.config)
+        self.path = path
+
+    def reset(self, params):
+        payload = dict(params)
+        if 'ref_path' in payload:
+            path = payload.pop('ref_path')
+            if path != self.path:
+                self.open(path)
+            info = self.env.window(**payload)
+            info.update(name=Path(path).stem,phase=payload['phase'],seed=self.env.domain.seed)
+        else:
+            _, info = self.env.reset(**payload)
+        return *self.env.observe(), info
+
+
+def worker(conn, ref_path: str, env_cfg_dict: dict, contact=None) -> None:
     try:
-        env = make(ref_path)
+        session = ExpertSession(ref_path, env_cfg_dict, contact)
         conn.send(('ready', None))
         while True:
             cmd, payload = conn.recv()
             if cmd == 'reset':
-                if 'ref_path' in payload:
-                    path = payload.pop('ref_path')
-                    if path != ref_path:
-                        ref_path = path
-                        env = make(path)
-                    info = env.window(**payload)
-                    info.update(name=Path(path).stem,phase=payload['phase'],seed=env.domain.seed)
-                else:
-                    _, info = env.reset(**payload)
-                conn.send(('ok', (*env.observe(), info)))
+                conn.send(('ok', session.reset(payload)))
             elif cmd == 'step':
-                obs, priv, reward, done, info = env.step(payload)
-                conn.send(('ok', (obs, priv, reward, done, info)))
+                conn.send(('ok', session.env.step(payload)))
             elif cmd == 'close':
                 break
             else:

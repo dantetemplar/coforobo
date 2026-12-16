@@ -17,7 +17,7 @@ app=modal.App('coforobo-drive-latency')
 app.include(trainer)
 
 
-@app.function(image=gpu,cpu=1,memory=5376,volumes=mounts,max_containers=32,timeout=420,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1,memory=5376,volumes=mounts,max_containers=2,timeout=900,retries=0)
 def simulate(name,receipt):
     import io
 

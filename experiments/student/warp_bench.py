@@ -50,7 +50,7 @@ def record(domain, weights):
     return buf.getvalue()
 
 
-warp_image = profile_image(vision_image(vision_base.pip_install('mujoco-warp==4.1.0','warp-lang==1.20.1')))
+warp_image = profile_image(vision_image(vision_base))
 
 
 @app.function(image=warp_image, gpu='L4', cpu=2, memory=14336, timeout=600, retries=0)

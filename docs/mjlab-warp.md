@@ -1,36 +1,32 @@
 # Station physics: mjlab + MuJoCo Warp
 
-The default remains native MuJoCo for historical rollouts, checkpoints and audits.
-`COFOROBO_SIM=mjlab` selects Warp explicitly. An unavailable or unsupported runtime
-is an error, not a silent fallback. The underlying scene, robot, actuators, sensor
-order, time step, torque compensation, contact judge and coffee rules are shared.
+The station, teacher and expert default to **mjlab on cuda:0**. There is no
+implicit CPU or native fallback. Keep the root .venv for exact historical audits
+with COFOROBO_SIM=native. Never mix new trajectories into historical caches.
 
 ## Reproduction
 
-Run from the repository root with the usual H2 assets and prepared pickup model:
+Run from the repository root with H2 assets and prepared pickup models:
 
 ```sh
-make mjlab-install       # wbc/.venv, CPU, station dependencies
-make mjlab-check         # pinned 3.11 comparison, including the floating balance gate
-make mjlab41-check       # 4.1 comparison, same controls and thresholds
-make mjlab41-test        # split steps, resets, forces, bed changes, balance, camera calibration
-make mjlab41-parity      # mechanical tests including the hand tool rig
+make mjlab-install       # wbc/.venv, CUDA PyTorch, locked station + WBC dependencies
+make mjlab-check         # native vs Warp, including floating balance
+make mjlab41-test        # split steps, resets, forces, bed changes, camera calibration
+make mjlab-parity        # mechanical tests including the hand tool rig
+make mjlab-continuous CASE=2  # full feedback replay, nonzero exit on failure
+# Repeat with CASE=3. Add OPTIONS="--pad-radius 2 --capsules" for the experimental pads.
+COFOROBO_ROBOT=h2 MUJOCO_GL=egl wbc/.venv/bin/python -m coforobo.scripts.mjlab_check --worlds 2 --ticks 100 --balance
+# One paid L4 job with two archived command sequences (run locally from repo root):
+PYTHONPATH=. modal run --detach experiments/probes/modal_apps/mjlab_check.py --action continuous --case 0
 ```
 
-`mjlab==1.6.1` declares `mujoco~=3.11.0` and `mujoco-warp~=3.11.0`.
-The 4.1 check uses `uv run --project wbc --no-sync --with-requirements wbc/warp41.txt`:
-a temporary overlay, **not** a supported upstream version combination. The WBC
-lock and root reference environment are not replaced. To test a project module:
+For CPU debugging use MJLAB_DEVICE=cpu for both make mjlab-install and the
+chosen target, or COFOROBO_DEVICE=cpu for a direct Python invocation. CPU
+physics is still mjlab. The root Makefile reference tests explicitly select native.
 
-```sh
-COFOROBO_SIM=mjlab COFOROBO_DEVICE=cpu COFOROBO_ROBOT=h2 MUJOCO_GL=egl \
-  uv run --project wbc --no-sync --with-requirements wbc/warp41.txt \
-  python -m coforobo.scripts.mjlab_check --worlds 2 --ticks 100 --balance
-```
-
-Use `MJLAB_DEVICE=cuda:0` on both `make mjlab-install` and a subsequent Make target
-for a CUDA-enabled PyTorch install. The table below is CPU **physics** only. The
-separate L4 camera benchmark does not establish CUDA physics parity.
+The WBC lock overrides mjlab 1.6.1's declared MuJoCo/MJWarp 3.11 pins with 4.1.0
+and pins warp-lang 1.20.1. This combination is **not supported upstream**.
+The comparison below is historical; the current lock no longer installs 3.11.
 
 ## Observed CPU results
 
@@ -48,19 +44,37 @@ commands. The sensor maximum is across heterogeneous raw channels.
 | Maximum raw sensor difference | 9.81 (fixed pelvis IMU) | 0.0000738 |
 | Maximum difference between identical worlds | 0 | 0 |
 
-`make mjlab-parity` intentionally runs the same unmodified contact assertions on
-3.11; `test_free_balance` detects its intermittent loss of support. No averaging of
+The historical tests used identical contact assertions on 3.11; `test_free_balance` detects its intermittent loss of support. No averaging of
 contact forces or changes to geometry or tolerances were used to pass on 4.1.
 
 ## Integration boundary
 
 - `coforobo.physics.Worlds` runs independent worlds under `mjlab.sim.Simulation`
   with device-resident state and actuator controls, optionally external wrenches.
-  The grasp rig uses this path. It assumes fixed material properties during replay.
-- `SplitStep` runs Warp step1/step2 around the existing 1 kHz controller. It mirrors
+  For a sensor-only feedback loop use `states, packets = worlds.rollout_policy(initial, actor, ticks)`.
+  Initial state is float32 [world, 1+nq+nv] on the simulation device. The actor
+  receives SDK-ordered q, dq, previously latched torque, IMUs [world,2,10] and
+  touch [world,2,33], and returns float32 targets [world,nu] in actuator order.
+  It is called every millisecond. Clone observations if retaining them. This is
+  a low-level controller interface, not a trained coffee policy or a task judge.
+  On a GTX 1650 with 16 fixed-pelvis worlds, median of three warm 100-tick
+  runs: 10,519 world-steps/s for replay vs 10,187 with a constant-target callback
+  and the full sensor latch. No neural network, coffee transfer or image synthesis
+  was timed here; maximum absolute qpos difference was 1.95e-5.
+  Its `rollout_tensors` accepts and returns device tensors. The grasp rig uses the NumPy adapter. It assumes fixed material properties during replay.
+- PPO trains the network on the selected device. CUDA environments share one
+  process but still step separately: this is not vectorized hybrid coffee physics.
+- `SplitStep` captures separate CUDA graphs around the 1 kHz controller. It mirrors
   observations, forces and contacts to MjData, updates payload and geometry, and
   rebuilds the collision pairs on changes to pressure node activation. This is a
   compatibility path, not fully device-resident control or batched coffee transport.
+- Dex3 pressure projection uses Warp kernels on the solver's contact buffer,
+  including contact world IDs, normal orientation, patch coverage, normalization,
+  sensor thresholds and saturation. Native audit continues using NumPy.
+- CUDA uses a pinned host mirror for MJWarp export. Set COFOROBO_PINNED_EXPORT=0
+  to benchmark the upstream exporter. GTX 1650, fixed pelvis, 50 warm samples:
+  median export 5.96 → 1.41 ms, full split tick 12.34 → 7.45 ms. This includes
+  the CPU controller, is slower than real time and is not batched throughput.
 - Warp 4.1 stores rotations as quaternions. The bridge reconstructs host matrices
   before control. Its host export omits the solver's internal island index tables:
   the 4.1 exporter can address stale rows after contact counts change. The solver's
@@ -136,6 +150,15 @@ the left thumb at the same tick in the press-onset window. Native narrowphase
 on the Warp transforms measured −11.38 µm between the left thumb and sleeve_11;
 Warp reported zero contacts for that pair. No tolerance or force threshold is relaxed.
 
+## Continuous feedback on L4 (archived columns, not hybrid-2)
+
+The original meshes lost grip at ticks 7,255 / 59,545 (turn2) and 5,766 / 59,552
+(turn3). With the opt-in capsule profile, turn2 advanced to tick 17,381, then
+failed the seated-basket requirement at 50.77% dose. These jobs preceded the
+pinned export optimization; the capsule job used device tactile projection.
+See out/mjlab/continuous_mjlab_gpu{_both,_cap2_capsules}.json. No full cycle
+has been validated on Warp. Do not mix these samples with accepted native runs.
+
 ## Experimental finger contact patches
 
 Only the left thumb and index distal contact hulls are modified, not the visible
@@ -158,13 +181,13 @@ archive replay remain unchanged. The experimental class is `CapStation`, not
 COFOROBO_ROBOT=h2 MUJOCO_GL=egl .venv/bin/python -m coforobo.scripts.mjlab_windows --record --case 2
 # Compare the two simulation engines with matching candidate geometry.
 COFOROBO_SIM=mjlab COFOROBO_DEVICE=cpu COFOROBO_ROBOT=h2 MUJOCO_GL=egl \
-  uv run --project wbc --no-sync --with-requirements wbc/warp41.txt python \
+  wbc/.venv/bin/python \
   -m coforobo.scripts.mjlab_windows --case 2 --pad-radius 2 --capsules
 # Paid GPU probe, both development trajectories in one container.
 PYTHONPATH=. modal run --detach experiments/probes/modal_apps/mjlab_check.py \
   --action windows --case 0 --pad-radius 2 --capsules
 # Native continuous feedback replay, not a Warp rollout. Repeat with --case 3.
-COFOROBO_ROBOT=h2 MUJOCO_GL=egl .venv/bin/python -m coforobo.scripts.mjlab_windows \
+COFOROBO_SIM=native COFOROBO_ROBOT=h2 MUJOCO_GL=egl .venv/bin/python -m coforobo.scripts.mjlab_windows \
   --continuous --case 2 --pad-radius 2 --capsules
 ```
 

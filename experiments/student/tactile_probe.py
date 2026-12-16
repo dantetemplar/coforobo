@@ -16,7 +16,7 @@ app=modal.App('coforobo-tactile05')
 OUT=Path('out/student05')
 
 
-@app.function(image=gpu,cpu=1,memory=5120,volumes=mounts,max_containers=30,timeout=320,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1,memory=5120,volumes=mounts,max_containers=2,timeout=900,retries=0)
 def run(name,gain):
     import cv2
     import numpy as np

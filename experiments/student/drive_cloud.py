@@ -116,7 +116,7 @@ def run_case(name,part,stage,parent):
     return row
 
 
-@app.function(image=gpu,cpu=1,memory=6144,volumes=mounts,max_containers=20,timeout=320,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1,memory=6144,volumes=mounts,max_containers=2,timeout=900,retries=0)
 def correct(receipt,index,teacher):
     import tempfile
 

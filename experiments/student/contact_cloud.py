@@ -16,7 +16,7 @@ OUT = Path('out/expert/fit03')
 CACHE = ROOT/'contact03'
 
 
-@app.function(image=gpu,cpu=1,memory=6144,volumes=mounts,max_containers=22,timeout=240,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1,memory=6144,volumes=mounts,max_containers=2,timeout=900,retries=0)
 def prepare(name: str):
     import numpy as np
     import torch
@@ -73,7 +73,7 @@ def prefix(name, target):
              commands=record['commands'].numpy(),ctrl=record['ctrl'].numpy())
 
 
-@app.function(image=gpu,cpu=1,memory=4608,volumes=mounts,max_containers=12,timeout=140,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1,memory=4608,volumes=mounts,max_containers=2,timeout=900,retries=0)
 def inspect_train(name: str, loaded: bool):
     import numpy as np
     import torch
@@ -109,7 +109,7 @@ def inspect_train(name: str, loaded: bool):
     return dict(name=name,cases=cases)
 
 
-@app.function(image=gpu,cpu=10,memory=28672,volumes=mounts,max_containers=3,timeout=950,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=10,memory=28672,volumes=mounts,max_containers=2,timeout=950,retries=0)
 def train_seed(seed: int):
     import subprocess
     import sys
@@ -123,7 +123,7 @@ def train_seed(seed: int):
         return seed,{p.name:p.read_bytes() for p in out.iterdir()}
 
 
-@app.function(image=gpu,cpu=1,memory=5376,volumes=mounts,max_containers=22,timeout=300,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1,memory=5376,volumes=mounts,max_containers=2,timeout=900,retries=0)
 def evaluate(name: str, mode: str, index: int, weights: bytes | None):
     import tempfile
 

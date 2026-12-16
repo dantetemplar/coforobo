@@ -6,7 +6,8 @@ build-backend = "uv_build"
 name = "coforobo-wbc"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
-dependencies = ["mjlab==1.6.1", "wbc-mjlab==0.0.6", "warp-lang==1.14.0", "coforobo-h2"]
+dependencies = ["mjlab==1.6.1", "wbc-mjlab==0.0.6", "warp-lang==1.20.1", "coforobo-h2",
+                "mujoco==4.1.0", "mujoco-warp==4.1.0"]
 
 [project.optional-dependencies]
 station = [
@@ -30,6 +31,8 @@ coffee-prepare = "coforobo_wbc.prepare:main"
 coffee-check = "coforobo_wbc.check:main"
 
 [tool.uv]
+# mjlab 1.6.1 declares 3.11; the station tests cover this explicit ABI override.
+override-dependencies = ["mujoco==4.1.0", "mujoco-warp==4.1.0"]
 conflicts = [[{ extra = "cpu" }, { extra = "cu128" }]]
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 

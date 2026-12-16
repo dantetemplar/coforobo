@@ -15,7 +15,8 @@ import torch
 from coforobo.expert.env import EnvConfig
 from coforobo.expert.policy import ActorCritic, NetConfig, RunningNorm, save_policy
 from coforobo.expert.reference import Reference
-from coforobo.expert.worker import worker
+from coforobo.expert.worker import ExpertSession, worker
+from coforobo.physics import policy_device
 
 
 @dataclass
@@ -53,6 +54,13 @@ class VecExpert:
         ctx = mp.get_context('spawn')
         self.conns, self.procs = [], []
         cfg = asdict(env_cfg)
+        self.n = n
+        self.sessions = []
+        if policy_device().startswith('cuda'):
+            # A CUDA context per process duplicates kernels and exhausts VRAM.
+            # Heterogeneous stations still need separate graphs and host judges.
+            self.sessions = [ExpertSession(str(ref_paths[i % len(ref_paths)]),cfg,contact) for i in range(n)]
+            return
         for i in range(n):
             parent, child = ctx.Pipe()
             path = ref_paths[i % len(ref_paths)]
@@ -66,7 +74,6 @@ class VecExpert:
             if status != 'ready':
                 self.close()
                 raise RuntimeError('Worker failed to start: ' + str(payload))
-        self.n = n
 
     def _recv(self, conn):
         status, payload = conn.recv()
@@ -75,23 +82,32 @@ class VecExpert:
         return payload
 
     def reset_all(self, params: list[dict]):
-        for conn, p in zip(self.conns, params, strict=True):
-            conn.send(('reset', p))
-        results = [self._recv(c) for c in self.conns]
+        if self.sessions:
+            results = [s.reset(p) for s,p in zip(self.sessions,params,strict=True)]
+        else:
+            for conn, p in zip(self.conns, params, strict=True):
+                conn.send(('reset', p))
+            results = [self._recv(c) for c in self.conns]
         obs = np.stack([r[0] for r in results]).astype(np.float32)
         priv = np.stack([r[1] for r in results]).astype(np.float32)
         infos = [r[2] for r in results]
         return obs, priv, infos
 
     def reset_one(self, i: int, params: dict):
-        self.conns[i].send(('reset', params))
-        obs, priv, info = self._recv(self.conns[i])
+        if self.sessions:
+            obs, priv, info = self.sessions[i].reset(params)
+        else:
+            self.conns[i].send(('reset', params))
+            obs, priv, info = self._recv(self.conns[i])
         return obs.astype(np.float32), priv.astype(np.float32), info
 
     def step(self, actions: np.ndarray):
-        for conn, a in zip(self.conns, actions, strict=True):
-            conn.send(('step', np.asarray(a, dtype=np.float64)))
-        results = [self._recv(c) for c in self.conns]
+        if self.sessions:
+            results = [s.env.step(np.asarray(a,dtype=np.float64)) for s,a in zip(self.sessions,actions,strict=True)]
+        else:
+            for conn, a in zip(self.conns, actions, strict=True):
+                conn.send(('step', np.asarray(a, dtype=np.float64)))
+            results = [self._recv(c) for c in self.conns]
         obs = np.stack([r[0] for r in results]).astype(np.float32)
         priv = np.stack([r[1] for r in results]).astype(np.float32)
         rewards = np.array([r[2] for r in results], dtype=np.float32)
@@ -100,6 +116,7 @@ class VecExpert:
         return obs, priv, rewards, dones, infos
 
     def close(self) -> None:
+        self.sessions.clear()
         for conn in self.conns:
             try:
                 conn.send(('close', None))
@@ -214,7 +231,8 @@ def _train(vec, env_for, ppo, env_cfg, ref_paths, out_dir, log_path, windows=Non
                         prior_sha256=hashlib.sha256(Path(ppo.contact_prior).read_bytes()).hexdigest())
     net_cfg = NetConfig(obs_dim=obs_dim, priv_dim=priv_dim, act_dim=act_dim,
                         hidden=ppo.hidden, log_std=ppo.log_std)
-    model = ActorCritic(net_cfg)
+    device = policy_device()
+    model = ActorCritic(net_cfg).to(device)
     obs_norm = RunningNorm(obs_dim)
     priv_norm = RunningNorm(priv_dim)
     optimizer = torch.optim.Adam(model.parameters(), lr=ppo.lr, eps=1e-5)
@@ -254,19 +272,19 @@ def _train(vec, env_for, ppo, env_cfg, ref_paths, out_dir, log_path, windows=Non
             priv_norm.update(priv)
             obs_n = obs_norm(obs)
             priv_n = priv_norm(priv)
-            x = _as_tensor(obs_n)
-            p = _as_tensor(priv_n)
+            x = _as_tensor(obs_n,device)
+            p = _as_tensor(priv_n,device)
             with torch.no_grad():
                 action, u, logp, value, entropy = model.sample(x, p)
-            actions = action.numpy()
+            actions = action.cpu().numpy()
             next_obs, next_priv, rewards, dones, infos = vec.step(actions)
             b_obs[t] = obs_n
             b_priv[t] = priv_n
             b_next_obs[t] = obs_norm(next_obs)
             b_next_priv[t] = priv_norm(next_priv)
-            b_u[t] = u.numpy()
-            b_logp[t] = logp.numpy()
-            b_value[t] = value.numpy()
+            b_u[t] = u.cpu().numpy()
+            b_logp[t] = logp.cpu().numpy()
+            b_value[t] = value.cpu().numpy()
             b_reward[t] = rewards
             terminal = np.array([bool(i.get('terminal')) for i in infos], dtype=bool)
             b_terminal[t] = terminal
@@ -294,18 +312,18 @@ def _train(vec, env_for, ppo, env_cfg, ref_paths, out_dir, log_path, windows=Non
             obs = next_obs
             priv = next_priv
         with torch.no_grad():
-            x_next = _as_tensor(b_next_obs.reshape(-1, obs_dim)).reshape(T, N, -1)
-            p_next = _as_tensor(b_next_priv.reshape(-1, priv_dim)).reshape(T, N, -1)
-            next_value = model.value(x_next, p_next).numpy()
+            x_next = _as_tensor(b_next_obs.reshape(-1, obs_dim),device).reshape(T, N, -1)
+            p_next = _as_tensor(b_next_priv.reshape(-1, priv_dim),device).reshape(T, N, -1)
+            next_value = model.value(x_next, p_next).cpu().numpy()
         values, rewards = b_value, b_reward
         adv = gae(rewards, values, next_value, b_terminal, b_done, ppo.gamma, ppo.gae_lambda)
         ret = adv + values
-        x_all = torch.as_tensor(b_obs.reshape(-1, obs_dim), dtype=torch.float32)
-        p_all = torch.as_tensor(b_priv.reshape(-1, priv_dim), dtype=torch.float32)
-        u_all = torch.as_tensor(b_u.reshape(-1, act_dim), dtype=torch.float32)
-        logp_old = torch.as_tensor(b_logp.reshape(-1), dtype=torch.float32)
-        adv_all = torch.as_tensor(adv.reshape(-1), dtype=torch.float32)
-        ret_all = torch.as_tensor(ret.reshape(-1), dtype=torch.float64).float()
+        x_all = torch.as_tensor(b_obs.reshape(-1, obs_dim), dtype=torch.float32, device=device)
+        p_all = torch.as_tensor(b_priv.reshape(-1, priv_dim), dtype=torch.float32, device=device)
+        u_all = torch.as_tensor(b_u.reshape(-1, act_dim), dtype=torch.float32, device=device)
+        logp_old = torch.as_tensor(b_logp.reshape(-1), dtype=torch.float32, device=device)
+        adv_all = torch.as_tensor(adv.reshape(-1), dtype=torch.float32, device=device)
+        ret_all = torch.as_tensor(ret.reshape(-1), dtype=torch.float32, device=device)
         if adv_all.numel() > 1:
             adv_all = (adv_all - adv_all.mean()) / (adv_all.std() + 1e-8)
         batch = adv_all.numel()
@@ -315,7 +333,7 @@ def _train(vec, env_for, ppo, env_cfg, ref_paths, out_dir, log_path, windows=Non
         for _ in range(ppo.epochs):
             rng.shuffle(idx)
             for start_i in range(0, batch, ppo.minibatch):
-                mb = torch.as_tensor(idx[start_i:start_i + ppo.minibatch])
+                mb = torch.as_tensor(idx[start_i:start_i + ppo.minibatch], device=device)
                 logp, val, ent = model.evaluate_actions(x_all[mb], p_all[mb], u_all[mb])
                 diff = logp.detach() - logp_old[mb]
                 approx_kl = float((diff.exp()-1.-diff).mean())
@@ -356,6 +374,6 @@ def _train(vec, env_for, ppo, env_cfg, ref_paths, out_dir, log_path, windows=Non
                         dict(iteration=iteration, refs=sorted({p['ref_path'] for row in windows[:iteration]
                                                                for p in row}) if windows else [str(p) for p in ref_paths],
                              stats=stats,
-                             env=asdict(env_cfg), **metadata))
+                             env=asdict(env_cfg), training_device=device, **metadata))
             latest = path
     return latest

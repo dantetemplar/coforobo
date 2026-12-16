@@ -25,7 +25,7 @@ def setup():
     cv2.setNumThreads(1)
 
 
-@app.function(image=gpu,cpu=1,memory=5500,volumes=mounts,max_containers=32,timeout=300,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1,memory=5500,volumes=mounts,max_containers=2,timeout=900,retries=0)
 def capture(name,delta):
     setup()
     import numpy as np
@@ -63,8 +63,7 @@ def capture(name,delta):
     return row,None if calib is None else calib.tolist()
 
 
-@app.function(image=gpu.add_local_file('out/wbc_pickup_h2.xml','/app/out/wbc_pickup_h2.xml'),
-              cpu=1,memory=4608,volumes=mounts,max_containers=32,timeout=300,retries=0)
+@app.function(image=gpu.add_local_file('out/wbc_pickup_h2.xml','/app/out/wbc_pickup_h2.xml'),gpu='L4',cpu=1,memory=4608,volumes=mounts,max_containers=2,timeout=900,retries=0)
 def test_window(name,calib,config,stop):
     import io
 
@@ -105,8 +104,7 @@ def test_window(name,calib,config,stop):
     return dict(**row,name=name,config=config),b.getvalue()
 
 
-@app.function(image=gpu.add_local_file('out/wbc_pickup_h2.xml','/app/out/wbc_pickup_h2.xml'),
-              cpu=1,memory=8192,volumes=mounts,max_containers=32,timeout=600,retries=0)
+@app.function(image=gpu.add_local_file('out/wbc_pickup_h2.xml','/app/out/wbc_pickup_h2.xml'),gpu='L4',cpu=1,memory=8192,volumes=mounts,max_containers=2,timeout=900,retries=0)
 def cycle(name,calib,config,sha):
     import hashlib
     import io

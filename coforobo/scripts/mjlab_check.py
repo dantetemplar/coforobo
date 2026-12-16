@@ -11,7 +11,7 @@ import numpy as np
 from coforobo_h2 import drives
 
 from coforobo.env.bare import BareCell, BareStation
-from coforobo.physics import SplitStep, Worlds
+from coforobo.physics import SplitStep, Worlds, device_name
 from coforobo.policy.pickup_bc import park
 
 
@@ -132,7 +132,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--worlds',type=int,default=2)
     parser.add_argument('--ticks',type=int,default=100)
-    parser.add_argument('--device',default='cpu')
+    parser.add_argument('--device',default=device_name())
     parser.add_argument('--floating',action='store_true')
     parser.add_argument('--balance',action='store_true',help='Also compare floating contact stability')
     args = parser.parse_args()
@@ -142,6 +142,8 @@ def main():
         os.environ['COFOROBO_DEVICE'] = args.device
         result['balance'] = {name:balance(name) for name in ('native','mjlab')}
     print(json.dumps(result,indent=2,allow_nan=False))
+    if args.balance and not all(row['passed'] for row in result['balance'].values()):
+        raise SystemExit(1)
 
 
 if __name__ == '__main__':

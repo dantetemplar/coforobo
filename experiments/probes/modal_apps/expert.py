@@ -6,16 +6,13 @@ from pathlib import Path
 
 import modal
 
+from experiments.probes.modal_apps.warp_runtime import kernels, runtime
+
 app = modal.App('coforobo-hybrid-expert')
 REFS = ('turn0', 'turn2_official', 'turn3_official')
-image = (modal.Image.debian_slim(python_version='3.12')
-         .apt_install('libgl1', 'libglib2.0-0')
-         .pip_install('numpy==2.5.5', 'scipy==1.18.1', 'mujoco==4.1.0', 'trimesh==4.12.2',
-                      'opencv-python-headless', 'pillow')
-         .pip_install('torch==2.12.1', index_url='https://download.pytorch.org/whl/cpu')
-         .pip_install('av', 'pyarrow')
-         .env({'PYTHONPATH': '/app:/app/h2/src', 'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1',
-               'MKL_NUM_THREADS': '1'})
+image = (runtime
+         .add_local_file('out/wbc_pickup_h2.xml','/app/out/wbc_pickup_h2.xml')
+         .add_local_python_source('experiments.probes.modal_apps.warp_runtime')
          .add_local_dir('coforobo', '/app/coforobo', ignore=['**/__pycache__/**'])
          .add_local_dir('h2/src', '/app/h2/src', ignore=['**/__pycache__/**'])
          .add_local_dir('data/equipment', '/app/data/equipment')
@@ -31,7 +28,7 @@ def setup():
             target.symlink_to(Path('/app/h2/src/coforobo_h2/assets') / subdir, target_is_directory=True)
 
 
-@app.function(image=image, cpu=1, memory=4096, timeout=150, retries=0)
+@app.function(image=image,gpu='L4',cpu=1,memory=8192,timeout=900,retries=0,volumes={'/warp-cache':kernels})
 def pilot() -> dict:
     import time
 
@@ -55,7 +52,7 @@ def pilot() -> dict:
                 seconds_per_million=elapsed*1e6/steps)
 
 
-@app.function(image=image, cpu=4, memory=12288, timeout=600, retries=0)
+@app.function(image=image,gpu='L4',cpu=4,memory=12288,timeout=900,retries=0,volumes={'/warp-cache':kernels})
 def fit(iterations: int) -> dict:
     import subprocess
     import sys
@@ -73,7 +70,7 @@ def fit(iterations: int) -> dict:
     return {f.name: f.read_bytes() for f in root.iterdir()}
 
 
-@app.function(image=image, cpu=1, memory=5120, timeout=240, retries=0, max_containers=8)
+@app.function(image=image,gpu='L4',cpu=1,memory=8192,timeout=900,retries=0,max_containers=2,volumes={'/warp-cache':kernels})
 def score(name: str, weights: bytes | None, push: bool) -> dict:
     import tempfile
 

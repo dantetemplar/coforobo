@@ -12,6 +12,12 @@ conflicts = [[
     { package = "coforobo-wbc", extra = "cu128" },
 ]]
 
+[manifest]
+overrides = [
+    { name = "mujoco", specifier = "==4.1.0" },
+    { name = "mujoco-warp", specifier = "==4.1.0" },
+]
+
 [[package]]
 name = "absl-py"
 version = "2.5.1"
@@ -220,6 +226,8 @@ source = { editable = "." }
 dependencies = [
     { name = "coforobo-h2", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
     { name = "mjlab", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
+    { name = "mujoco", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
+    { name = "mujoco-warp", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
     { name = "warp-lang", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
     { name = "wbc-mjlab", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
 ]
@@ -249,6 +257,8 @@ requires-dist = [
     { name = "av", marker = "extra == 'station'", specifier = ">=14" },
     { name = "coforobo-h2", editable = "../h2" },
     { name = "mjlab", specifier = "==1.6.1" },
+    { name = "mujoco", specifier = "==4.1.0" },
+    { name = "mujoco-warp", specifier = "==4.1.0" },
     { name = "opencv-python-headless", marker = "extra == 'feedback'", specifier = ">=4.10" },
     { name = "opencv-python-headless", marker = "extra == 'station'", specifier = ">=4.10" },
     { name = "pyarrow", marker = "extra == 'station'", specifier = ">=18" },
@@ -258,7 +268,7 @@ requires-dist = [
     { name = "torchvision", marker = "extra == 'cpu'", specifier = "==0.27.1", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "coforobo-wbc", extra = "cpu" } },
     { name = "torchvision", marker = "extra == 'cu128'", specifier = "==0.26.0", index = "https://download.pytorch.org/whl/cu128", conflict = { package = "coforobo-wbc", extra = "cu128" } },
     { name = "trimesh", marker = "extra == 'station'", specifier = ">=4.12,<5" },
-    { name = "warp-lang", specifier = "==1.14.0" },
+    { name = "warp-lang", specifier = "==1.20.1" },
     { name = "wbc-mjlab", specifier = "==0.0.6" },
 ]
 provides-extras = ["station", "cpu", "cu128", "feedback"]
@@ -1046,37 +1056,76 @@ wheels = [
 
 [[package]]
 name = "mujoco"
-version = "3.11.0"
+version = "4.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "absl-py", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
-    { name = "etils", extra = ["epath"], marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
     { name = "glfw", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
+    { name = "mujoco-core", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
+    { name = "mujoco-studio", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
     { name = "numpy", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
     { name = "pyopengl", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3b/2d/290f3f4062eec1c0d5246de0a75f1b18b59a1961081f49ddc97333fc8263/mujoco-3.11.0.tar.gz", hash = "sha256:390856102af9547dfd87cb2791eb105a3d2e00a37323fe9a12ed17e512aff1a6", size = 1139880, upload-time = "2026-07-28T01:23:32.252Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2b/8f/fd5a2f687a7215933894c026a7b5180442c0c63f0832d735f88a51244777/mujoco-4.1.0.tar.gz", hash = "sha256:a4e1bc9b979abaf090890cabb1456cfe6590586d0359e12c610813c6c1d1a079", size = 154890, upload-time = "2026-12-01T16:33:29.527Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/87/b3/b2b449b5978bcb13277c9e50d764e6d8cd9534f58f071fb1647724123e2c/mujoco-3.11.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:3609c198de090c8218b9cc62ca6133f0feede8edd103b743b8002f3f735fcd9b", size = 17511145, upload-time = "2026-07-28T01:22:43.668Z" },
-    { url = "https://files.pythonhosted.org/packages/1a/65/d8130bb8a673f9cdc8a8fb2ef02f9b6931708567de57f17395106e83b4e3/mujoco-3.11.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:517bff03623c3329a563f575afd7d731b0be5c4f92a54dcec934b99120b4a9ec", size = 17704436, upload-time = "2026-07-28T01:22:47.05Z" },
-    { url = "https://files.pythonhosted.org/packages/41/d6/7b79f5d8fbd019658a3b5feb6ffd09c1e727eaf93f518685d3cc105a28f5/mujoco-3.11.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:f40214fefc8c2fe0002a3c8abadf30de7a3330634f3c45cc29b407b40a0173fc", size = 18868030, upload-time = "2026-07-28T01:22:50.494Z" },
-    { url = "https://files.pythonhosted.org/packages/19/46/f994cd7d973c4db4f6b5af19ba6eb62703b9aafc8f894c5bc5ceadd31b0d/mujoco-3.11.0-cp312-cp312-win_amd64.whl", hash = "sha256:98c08a5eec9411ecd6f763f1e635fbc8f31e3ea3701584d6b7edcc24d8d6c575", size = 15791637, upload-time = "2026-07-28T01:22:53.922Z" },
+    { url = "https://files.pythonhosted.org/packages/73/11/176cb8b2763a78a32bb0f65e7217da384fc1bde31c97711b96de42af6ff8/mujoco-4.1.0-py3-none-any.whl", hash = "sha256:eda027b90442bbd786862f7a2d6125162712ea2a5066228413678c3ed02b359b", size = 108621, upload-time = "2026-12-01T16:33:27.604Z" },
+]
+
+[[package]]
+name = "mujoco-core"
+version = "4.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/80/5e/b3eb11ce0b83990a817c250dbbb23ae52d52f29ae11ccb9bfe4e640c2f87/mujoco_core-4.1.0.tar.gz", hash = "sha256:5be81b551dbc497ef570cdf59595838a34ed4ab475544ac9578017fe49023f7c", size = 1916919, upload-time = "2026-12-01T16:32:01.986Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f0/1d/636eafcd254df09a02a307ce4ecc09640154361b860ce086d78052577a2a/mujoco_core-4.1.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:485d4b76c5e04a2a827d082ff1b76f82a719f6e5ee0f30dcacbe0260541ff0ef", size = 10201253, upload-time = "2026-12-01T16:31:03.898Z" },
+    { url = "https://files.pythonhosted.org/packages/f6/5e/09af73eaf08a21fc9e0409bd144acc41c9fd826fd7b0472fe175c750217f/mujoco_core-4.1.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:d8ed2e5a5a5ac7a57d9b9ee0c60f57759c85e37604106653ee7d9fb016f272fb", size = 9027179, upload-time = "2026-12-01T16:31:06.366Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/e1/b90937bb2347e1badf51b57b586db6d1b73000146f37d9f7d4747b9958f8/mujoco_core-4.1.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9c35d8549a606c173328d1a50b0c2fa470e27f6ed0e57dadc2e1f1db1ff674dc", size = 9748493, upload-time = "2026-12-01T16:31:09.217Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/d9/75146dae2a66cd22d9addc1293ea1d21d3e38162a5f6dc75e277177640bf/mujoco_core-4.1.0-cp312-cp312-win_amd64.whl", hash = "sha256:771e7aa6f7dccd1c4a96ecac4fe8176345087a842c2547a7f995d375019f0a3e", size = 8268361, upload-time = "2026-12-01T16:31:11.75Z" },
+]
+
+[[package]]
+name = "mujoco-studio"
+version = "4.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "mujoco-core", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
+    { name = "mujoco-studio-wasm", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
+    { name = "numpy", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
+    { name = "websockets", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/d2/fe/8f519600b9d0258cda1c1b6d3dca09b87cd6450a938a328fb887440b1fb2/mujoco_studio-4.1.0.tar.gz", hash = "sha256:10c42f9eeae272e72548ef925529d09f6fd28002fb8365f8f4b71554ff7c6d92", size = 435165, upload-time = "2026-12-01T16:33:08.874Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/65/93/5f08c9113601af3a554e2181111476a68ccd000365c8a5816617480dc344/mujoco_studio-4.1.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:f17de5b967bae10de3ac4b183f9fad3cd4d9277b20e8c690219f8c4443f68ef6", size = 7156503, upload-time = "2026-12-01T16:32:22.737Z" },
+    { url = "https://files.pythonhosted.org/packages/ee/b3/6b83bc9cb0d5d9703cfcdf5766b474edd04e390aa7dfb51993435c5deccf/mujoco_studio-4.1.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:517d00cac468f37c2948776adddf58f5728d8efaee46d2190273ef4db79a1dd7", size = 7597766, upload-time = "2026-12-01T16:32:24.906Z" },
+    { url = "https://files.pythonhosted.org/packages/35/be/5735adffd849ed715510a942cdf96a2444f2edf1aa3157ed6cc13473a9f0/mujoco_studio-4.1.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:3054e306efd58823027d85ea34afe9e8f0e5f8939291056d09d70e73a02ee55c", size = 8060974, upload-time = "2026-12-01T16:32:27.142Z" },
+    { url = "https://files.pythonhosted.org/packages/84/af/f7ff9b1f94aea092e55d3fc1e0fb803b9be12b228b664bb32d466e30e8f9/mujoco_studio-4.1.0-cp312-cp312-win_amd64.whl", hash = "sha256:467cf427123b26fc3661d087c9291312e491467805003467ddd7e2a7fad30411", size = 7307749, upload-time = "2026-12-01T16:32:29.116Z" },
+]
+
+[[package]]
+name = "mujoco-studio-wasm"
+version = "4.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f3/a5/244c4fe1414a556e388f5f5cb61fa12c95a715fa225a17290a31e37c6517/mujoco_studio_wasm-4.1.0.tar.gz", hash = "sha256:7bf9601dc4561ecd76b5f4eca3d1b3d4f9e86aacdc7821a2c4326cd36c16c668", size = 2584839, upload-time = "2026-12-01T16:32:08.285Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f3/f0/e784efd985867c745395410d89985d705de93ca4dac85fb41cb7ab8bf65c/mujoco_studio_wasm-4.1.0-py3-none-any.whl", hash = "sha256:588562726c1ace9d78e3778a17f944b23b904376fa5ea26fa52840c5267e8f7f", size = 2545870, upload-time = "2026-12-01T16:32:05.977Z" },
 ]
 
 [[package]]
 name = "mujoco-warp"
-version = "3.11.0"
+version = "4.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "absl-py", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
     { name = "etils", extra = ["epath"], marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
-    { name = "mujoco", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
+    { name = "mujoco-core", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
     { name = "numpy", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
     { name = "warp-lang", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/2c/02/da883029b3661619651d0e2469ec17df92dd64ca5de25119886d516ee1de/mujoco_warp-3.11.0.tar.gz", hash = "sha256:e9e521a3809b95baa98c44bd4fcaccb035b5c700e2616efc52ebc33d29ae2eef", size = 2075418, upload-time = "2026-07-28T01:21:41.987Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/27/66/c5b2966ddc8d7cccdaa9196515d638f9169e885f6ee0d6021fc1ad93ef30/mujoco_warp-4.1.0.tar.gz", hash = "sha256:c493c39a814dafa2d9bbc83851934bf338c2c6f9a2aeab679e4f98c85c6f068b", size = 2549517, upload-time = "2026-12-01T16:30:06.485Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e6/03/9bf86946c755a9a020c1bea587841472b0206351f73f67e41050fcb2a20c/mujoco_warp-3.11.0-py3-none-any.whl", hash = "sha256:97e77e877c1c2ea064ae68eaace2333dec94f2d8984091ba7b383bc8c34958f6", size = 2153348, upload-time = "2026-07-28T01:21:40.18Z" },
+    { url = "https://files.pythonhosted.org/packages/4c/ca/5d72995aa1edd75804ff7c5d6c7fcc20b80cc1da2333c067c31ea798bff6/mujoco_warp-4.1.0-py3-none-any.whl", hash = "sha256:246c9268f3fb35a2ab470ea7c7ed42a38260bb92a00ac23abdd07b3db5bec2b4", size = 2631085, upload-time = "2026-12-01T16:30:04.801Z" },
 ]
 
 [[package]]
@@ -2396,16 +2445,17 @@ wheels = [
 
 [[package]]
 name = "warp-lang"
-version = "1.14.0"
+version = "1.20.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine != 'x86_64' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128') or (sys_platform != 'linux' and extra == 'extra-12-coforobo-wbc-cpu' and extra == 'extra-12-coforobo-wbc-cu128')" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/83/0f/28ba3c563a87adb85884fb59f5f281446f99a338c907e2b3f0b9f2f4a76c/warp_lang-1.14.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:12656050545cc77bf9b9b155399496c1a6279b5b6c59e407507d6858a2beb4a2", size = 24755239, upload-time = "2026-06-01T15:15:53.395Z" },
-    { url = "https://files.pythonhosted.org/packages/9a/32/784829665b0cc6fadada337f103c811b7bf92a951a69c08f7e3cd6ab2580/warp_lang-1.14.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:70cd127d0e9109417099649fedf9d00f39f1307ccb7a6e9fb87661337868d7de", size = 138666257, upload-time = "2026-06-01T15:15:59.163Z" },
-    { url = "https://files.pythonhosted.org/packages/6f/e1/1f882dfbf4b2528093722423b389984eb65433ac5ebe53f94a1f9a72c262/warp_lang-1.14.0-py3-none-manylinux_2_34_aarch64.whl", hash = "sha256:f482787e8da9c9ef045601fde99095e16d604fbcc3cbb4a1e0cef0769388b316", size = 140159761, upload-time = "2026-06-01T15:16:04.039Z" },
-    { url = "https://files.pythonhosted.org/packages/bc/6a/f530a27d627c19302d40d100ad986b7d1722237866fe178a0c5233a4717e/warp_lang-1.14.0-py3-none-win_amd64.whl", hash = "sha256:936b49ec78237f9760e58cbe9c46ee6f4244aefbd62071c4fa9fd3b313dfa878", size = 121919902, upload-time = "2026-06-01T15:16:05.777Z" },
+    { url = "https://files.pythonhosted.org/packages/89/73/5b9c82ff64dc367f78d7b5a479a76ff6d57b69c468155f26bebb8c36a81d/warp_lang-1.20.1-py3-none-macosx_11_0_arm64.whl", hash = "sha256:92aa47ad5a797b7484747a058e613a2fb019a2a3748ea907f7c0b155d509833a", size = 28712253, upload-time = "2026-12-12T02:07:40.483Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/b2/ef59b25024566056f6917e165f95fb14a46c35082da6b13dc2fd57c4776d/warp_lang-1.20.1-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:6b04a0f2bdba5a6ec3dac2339a5ed3b54ee5339daf14713d9a56ca667c2b0d72", size = 150155260, upload-time = "2026-12-12T02:08:06.981Z" },
+    { url = "https://files.pythonhosted.org/packages/52/f1/d95e131599923eadb2807559f62c918127194c06de9f99c7935f49649cdd/warp_lang-1.20.1-py3-none-manylinux_2_34_aarch64.whl", hash = "sha256:4bd7497f08bed7325592193a65bb5b8d07c522f3750adc3abbe8afa9326d82dd", size = 148661680, upload-time = "2026-12-12T02:08:37.778Z" },
+    { url = "https://files.pythonhosted.org/packages/36/6c/406ea1286415872ae2db576ea26e09cff0959d79b231aa81fa4e2c8b2938/warp_lang-1.20.1-py3-none-win_amd64.whl", hash = "sha256:685b615e5b2c484042fe0f803c98dbe92bea2cac1f3d600af227009cdbc37a22", size = 135790594, upload-time = "2026-12-12T02:09:10.139Z" },
+    { url = "https://files.pythonhosted.org/packages/91/76/ab7ae8c97ce67958fc81b52202ca5e4728bccbbc45911a1fd4c75156f448/warp_lang-1.20.1-py3-none-win_arm64.whl", hash = "sha256:aa50a5756953a39a829b479728c72689b4a0b6a8859e9c29f216b8826a4d2075", size = 124714595, upload-time = "2026-12-12T02:09:43.289Z" },
 ]
 
 [[package]]

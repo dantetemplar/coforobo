@@ -232,7 +232,12 @@ class ExpertEnv:
         body.mass[0], body.ipos[:], body.inertia[:] = ref.mass0, ref.ipos0, ref.inertia0
         bed = self.domain.material()
         bed.apply(m, 0.)
+        previous = getattr(self,'cell',None)
         c = self.cell = self.cell_type(self.domain, m, bed, self.initial)
+        if previous is not None and previous.physics.name == c.physics.name:
+            # Keep compiled graphs for the same model. begin() uploads the new
+            # state and rebuilds collision pairs if the bed changed topology.
+            c.physics = previous.physics
         c.cfg, c.reference = self.cfg, ref
         d = self.data = c.data
         mj.mj_forward(m, d)

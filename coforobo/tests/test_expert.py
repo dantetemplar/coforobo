@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from dataclasses import asdict
 from pathlib import Path
+from unittest.mock import patch
 
 import mujoco as mj
 import numpy as np
@@ -16,7 +17,7 @@ from coforobo_h2 import drives
 from coforobo.env.bare import BareStation
 from coforobo.expert.env import EnvConfig, ExpertEnv
 from coforobo.expert.policy import ActorCritic, ExpertPolicy, NetConfig, RunningNorm, save_policy
-from coforobo.expert.ppo import gae
+from coforobo.expert.ppo import VecExpert, gae
 from coforobo.expert.reference import CTRL, ArmChain, Reference
 from coforobo.policy.pickup_bc import park
 
@@ -80,6 +81,26 @@ class ExpertScaffold(unittest.TestCase):
         _, mm, deg = chain.solve(q + .01, target, orientation, root, rot)
         self.assertLess(float(mm.max()), .01)
         self.assertLess(float(deg.max()), .01)
+
+    def test_shared_process_sessions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'ref.npz'
+            _write_synthetic_reference(path)
+            with patch('coforobo.expert.ppo.policy_device',return_value='cuda:0'):
+                vec = VecExpert([path],1,EnvConfig())
+            try:
+                self.assertFalse(vec.procs)
+                params = dict(tick=0,horizon_steps=1)
+                obs,priv,_ = vec.reset_all([params])
+                _,_,reward,done,_ = vec.step(np.zeros((1,len(CTRL))))
+                self.assertTrue(done[0] and np.isfinite(reward[0]))
+                first = vec.sessions[0].env.cell.physics
+                x,p,_ = vec.reset_one(0,params)
+                self.assertIs(first,vec.sessions[0].env.cell.physics)
+                np.testing.assert_array_equal(x,obs[0])
+                np.testing.assert_array_equal(p,priv[0])
+            finally:
+                vec.close()
 
     def test_env_and_policy_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -8,17 +8,17 @@ from pathlib import Path
 import modal
 
 from experiments.probes.modal_apps.expert import setup
-from experiments.student.cloud import ROOT, SOURCE, cpu, gpu, groups, run
+from experiments.student.cloud import ROOT, SOURCE, gpu, groups, kernels, run, station_image
 from experiments.student.cloud import mounts as vision_mounts
 from experiments.student.split import representatives
 
 app = modal.App('coforobo-ppo02')
 OUT = Path('out/expert/fit02')
 CKPT = 'checkpoint_0040.pt'
-mounts: dict = {'/student':run}
+mounts: dict = {'/student':run,'/warp-cache':kernels}
 
 
-@app.function(image=cpu, cpu=1, memory=4096, volumes=mounts, timeout=300, max_containers=17, retries=0)
+@app.function(image=station_image,gpu='L4',cpu=1, memory=4096, volumes=mounts, timeout=900, max_containers=2, retries=0)
 def score(name: str, weights: bytes | None):
     import tempfile
 
@@ -40,7 +40,7 @@ def replay_setup():
     setup()
 
 
-@app.function(image=gpu, cpu=10, memory=24576, volumes=mounts, timeout=1000, retries=0)
+@app.function(image=gpu,gpu='L4',cpu=10, memory=24576, volumes=mounts, timeout=1000, retries=0)
 def fit():
     import subprocess
     import sys
@@ -86,7 +86,7 @@ def capture(name: str):
     return dict(name=name,prefix=hashlib.sha256(path.read_bytes()).hexdigest())
 
 
-@app.function(image=gpu, cpu=1, memory=5120, volumes=mounts, timeout=270, max_containers=16, retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1, memory=5120, volumes=mounts, timeout=900, max_containers=2, retries=0)
 def recover(name: str, index: int, mode: str, weights: bytes | None):
     import tempfile
 
@@ -116,7 +116,7 @@ def recover(name: str, index: int, mode: str, weights: bytes | None):
                     failure=env.failure or audit.get('failure'),audit=audit)
 
 
-@app.function(image=gpu, cpu=1, memory=5120, volumes=mounts, timeout=100, max_containers=6, retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1, memory=5120, volumes=mounts, timeout=900, max_containers=2, retries=0)
 def probe(name: str, weights: bytes):
     """Measure tracking error before the expert has executed its first command."""
     import tempfile

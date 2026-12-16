@@ -10,11 +10,19 @@ import mujoco as mj
 import numpy as np
 
 from coforobo.env.bare import BareCell, BareStation
-from coforobo.physics import SplitStep, Worlds, backend
+from coforobo.physics import SplitStep, Worlds, backend, device_name
 from coforobo.policy.pickup_bc import park
 
 
 class PhysicsSelection(unittest.TestCase):
+    def test_default_gpu_no_implicit_fallback(self):
+        with patch.dict(os.environ,clear=True):
+            self.assertEqual(SplitStep().name,'mjlab')
+            self.assertEqual(device_name(),'cuda:0')
+        with patch.dict(os.environ,COFOROBO_DEVICE='auto'):
+            with self.assertRaises(ValueError):
+                device_name()
+
     def test_explicit_engine(self):
         with patch.dict(os.environ, COFOROBO_SIM='unknown'):
             with self.assertRaises(ValueError):
@@ -22,6 +30,7 @@ class PhysicsSelection(unittest.TestCase):
         with patch.dict(os.environ, COFOROBO_SIM='mjlab'):
             self.assertEqual(SplitStep().name,'mjlab')
         self.assertEqual(SplitStep('native').name,'native')
+        self.assertEqual(SplitStep('native').provenance()['engine'],'native')
 
 
 @unittest.skipUnless(os.environ.get('COFOROBO_SIM')=='mjlab','requires the mjlab station runtime')
@@ -39,6 +48,8 @@ class MjlabStation(unittest.TestCase):
         sim = cell.physics.sim
         assert sim is not None
         self.assertEqual(sim.num_envs,1)
+        self.assertEqual(cell.physics.provenance()['mujoco_warp'],'4.1.0')
+        self.assertEqual(cell.physics.provenance()['device'],str(sim.wp_device))
         self.assertAlmostEqual(sim.mj_model.opt.timestep,.001)
         self.assertEqual(sim.mj_model.opt.impratio,self.model.opt.impratio)
         self.assertEqual(sim.mj_model.opt.cone,self.model.opt.cone)
@@ -56,6 +67,15 @@ class MjlabStation(unittest.TestCase):
             np.testing.assert_array_equal(contact.geom,[contact.geom1,contact.geom2])
             if address[i,0]>=0:
                 self.assertAlmostEqual(force[0],forces[address[i,0]],places=5)
+        if sim.use_cuda_graph:
+            from coforobo.physics import _PinnedExport
+            with cell.physics.wp.ScopedDevice(sim.wp_device):
+                pinned = _PinnedExport(cell.physics.wp,cell.physics._export)
+                host = mj.MjData(self.model)
+                cell.physics.mw.get_data_into(host,self.model,pinned.fetch())
+                for name in ('qpos','qvel','sensordata','efc_force','qfrc_bias','xmat','geom_xpos'):
+                    np.testing.assert_array_equal(getattr(host,name),getattr(cell.data,name),err_msg=name)
+                np.testing.assert_array_equal(host.contact.geom,cell.data.contact.geom)
         self.assertIsNone(deepcopy(cell.physics).sim)
         with self.assertRaises(RuntimeError):
             cell.physics.finish(cell.model,cell.data)
@@ -71,6 +91,68 @@ class MjlabStation(unittest.TestCase):
         cell.physics.begin(cell.model,cell.data)
         self.assertAlmostEqual(cell.physics.sim.wp_model.body_mass.numpy()[0,basket.id],basket.mass.item(),places=6)
 
+    def test_batched_tactile_projection(self):
+        from coforobo.control.dex3 import WarpSkin
+        m,_ = self.domain.build(fixed=True)
+        worlds = Worlds(m,2)
+        skin = WarpSkin(worlds.sim,prefix='')
+        d = worlds.sim.wp_data
+        g,(body,patch) = next(iter(skin.by_geom.items()))
+        other = next(i for i in range(m.ngeom) if i not in skin.by_geom)
+        # Two worlds share one contact buffer. Reverse contact order in world 1.
+        def upload(target, index, values):
+            host = target.numpy().copy()
+            host[index] = values
+            target.assign(host)
+        upload(d.nacon,0,2)
+        upload(d.contact.worldid,slice(2),[0,1])
+        upload(d.contact.geom,slice(2),[[g,other],[other,g]])
+        upload(d.contact.efc_address,(slice(2),0),0)
+        upload(d.efc.force,(slice(None),0),[4.,7.])
+        upload(d.xpos,(slice(None),body),[0.,0.,0.])
+        upload(d.xquat,(slice(None),body),[1.,0.,0.,0.])
+        upload(d.contact.pos,slice(2),patch.centers[0])
+        upload(d.contact.frame,(slice(2),0),[patch.normals[0],-patch.normals[0]])
+        expected = np.zeros((2,2,33))
+        for i,load in enumerate((4.,7.)):
+            patch.deposit(expected[i],patch.centers[0],patch.normals[0],np.asarray(load))
+        worlds.wp.synchronize_device(worlds.sim.wp_device)
+        values = skin.tensor()
+        worlds.wp.synchronize_device(worlds.sim.wp_device)
+        np.testing.assert_allclose(values.cpu().numpy(),skin.readout(expected),atol=1e-5)
+        upload(d.nacon,0,0)
+        values = skin.tensor()
+        worlds.wp.synchronize_device(worlds.sim.wp_device)
+        self.assertFalse(values.any())
+
+    def test_device_feedback_latch_and_reset(self):
+        import torch
+
+        from coforobo.control.proprio import SensorBus
+        m,_ = self.domain.build(fixed=True)
+        worlds = Worlds(m,2)
+        bus = SensorBus(m)
+        initial = worlds.qpos.new_tensor(np.r_[0.,self.initial,np.zeros(m.nv)]).repeat(2,1)
+        pos = m.jnt_qposadr[m.actuator_trnid[:,0]]
+        control = worlds.ctrl.new_tensor(self.initial[pos].clip(*m.actuator_ctrlrange.T)).repeat(2,1)
+        ref,_ = worlds.rollout_tensors(initial,control[:,None,:].expand(-1,4,-1))
+        seen = []
+
+        def policy(q,dq,tau,imu,touch):
+            self.assertEqual(q.shape,dq.shape)
+            self.assertEqual(tuple(touch.shape),(2,2,33))
+            seen.append((tau.clone(),imu.clone(),touch.clone()))
+            return control
+
+        for _ in range(2):
+            seen.clear()
+            actual,packet = worlds.rollout_policy(initial,policy,4)
+            torch.testing.assert_close(actual,ref,atol=1e-5,rtol=1e-5)
+            self.assertEqual(len(seen),4)
+            self.assertFalse(seen[0][0].any() or seen[0][2].any())
+            np.testing.assert_allclose(seen[0][1][0,:,7:].cpu().numpy(),bus.last_acc,atol=1e-6)
+            np.testing.assert_array_equal(seen[1][0].cpu().numpy(),packet[:,0].cpu().numpy()[:,bus.tau])
+
     def test_batched_reset_and_applied_force(self):
         m,_ = self.domain.build(fixed=True)
         worlds = Worlds(m,2)
@@ -80,6 +162,14 @@ class MjlabStation(unittest.TestCase):
         command = np.zeros((2,6,m.nu+6*m.nbody))
         command[:,:,:m.nu] = self.initial[pos]
         a, packets = worlds.rollout(state,command)
+        import torch
+        inputs = [torch.as_tensor(x,device=worlds.qpos.device,dtype=torch.float32) for x in (state,command)]
+        states, sensors = worlds.rollout_tensors(*inputs)
+        self.assertEqual(states.device,worlds.qpos.device)
+        self.assertEqual(sensors.device,worlds.qpos.device)
+        np.testing.assert_allclose(states.cpu().numpy(),a,atol=1e-5)
+        with self.assertRaises(ValueError):
+            worlds.rollout_tensors(inputs[0].double(),inputs[1])
         np.testing.assert_allclose(a[0],a[1],atol=1e-5)
         self.assertEqual(packets.shape,(2,6,m.nsensordata))
         command[1,:,m.nu+6*m.body('basket').id+2] = 10.

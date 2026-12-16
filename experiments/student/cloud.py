@@ -7,15 +7,16 @@ from pathlib import Path
 
 import modal
 
-from experiments.probes.modal_apps.bare_student import base_image, setup
-from experiments.probes.modal_apps.expert import image as cpu
+from experiments.probes.modal_apps.bare_student import setup
+from experiments.probes.modal_apps.expert import image as station_image
+from experiments.probes.modal_apps.warp_runtime import kernels, vision_runtime
 from experiments.student.split import representatives
 
 app = modal.App('coforobo-visual-bc01')
 data = modal.Volume.from_name('coforobo-bare')
 weights = modal.Volume.from_name('coforobo-stereopatch')
 run = modal.Volume.from_name('coforobo-visual-bc01', create_if_missing=True)
-mounts: dict = {'/data':data, '/weights':weights, '/student':run}
+mounts: dict = {'/data':data, '/weights':weights, '/student':run, '/warp-cache':kernels}
 ROOT = Path('/student')
 SOURCE = Path('/data/bare_dataset_single_100/episodes')
 STUDENT = Path('/data/bare_student_01/episodes')
@@ -29,8 +30,8 @@ def code(image):
             .add_local_file(EXPERT, '/expert.pt'))
 
 
-cpu = code(cpu)
-vision_base = base_image.pip_install('transformers==5.27.1','defm==1.1.0').pip_install('pyarrow==19.0.1')
+station_image = code(station_image)
+vision_base = vision_runtime().pip_install('transformers==5.27.1','defm==1.1.0').pip_install('pyarrow==19.0.1')
 
 
 def vision_image(base):
@@ -59,7 +60,7 @@ def check(name):
     return info
 
 
-@app.function(image=cpu, cpu=1, memory=6144, volumes=mounts, timeout=300, max_containers=12, retries=0)
+@app.function(image=station_image,gpu='L4',cpu=1, memory=6144, volumes=mounts, timeout=900, max_containers=2, retries=0)
 def compatibility(name: str, physical: bool):
     setup()
     import numpy as np
@@ -160,7 +161,7 @@ def physical(name: str, stage: str):
     return row
 
 
-@app.function(image=gpu, cpu=1, memory=8192, volumes=mounts, timeout=480, max_containers=10,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1, memory=8192, volumes=mounts, timeout=900, max_containers=2,retries=0)
 def relabel(name: str):
     import os
     os.environ['MUJOCO_GL'] = os.environ['PYOPENGL_PLATFORM'] = 'osmesa'

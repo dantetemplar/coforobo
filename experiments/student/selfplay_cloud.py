@@ -18,7 +18,7 @@ PLAN_PATH=Path('experiments/student/selfplay05.json') if modal.is_local() else P
 PLAN=json.loads(PLAN_PATH.read_text())
 
 
-@app.function(image=gpu,cpu=1,memory=5120,volumes=mounts,max_containers=60,timeout=320,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1,memory=5120,volumes=mounts,max_containers=2,timeout=900,retries=0)
 def play(seed,sha):
     from dataclasses import asdict
 
@@ -47,7 +47,7 @@ def play(seed,sha):
     return dict(**row,seed=seed,coffee=domain['coffee'],sha256=sha),blob.getvalue()
 
 
-@app.function(image=gpu,cpu=1,memory=5120,volumes=mounts,max_containers=60,timeout=900,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1,memory=5120,volumes=mounts,max_containers=2,timeout=900,retries=0)
 def heldout(name,sha,blind,limit=20000):
     from experiments.student.grasp_cloud import trial
     return trial.local(name,sha,blind,limit)

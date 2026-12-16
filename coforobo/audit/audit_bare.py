@@ -16,6 +16,7 @@ from coforobo.audit.protocol import PROTOCOL
 from coforobo.control.proprio import Packet
 from coforobo.env.bare import VERSION, BareCell, BareStation
 from coforobo.env.bed import Bed
+from coforobo.physics import SplitStep
 from coforobo.policy.pickup_bc import park
 from coforobo.types import JsonObject, Trace
 from coforobo.util import digest, load
@@ -118,6 +119,13 @@ def check(root: Path,series: str,index: int,mode: str) -> JsonObject:
     plan = load(root/(series+'_plan.json'))
     folder = root/(series+str(index))
     info = load(folder/'initial.json')
+    if mode=='physics':
+        expected = info.get('physics')
+        selected = SplitStep()
+        if expected is None and selected.name!='native':
+            raise ValueError('Historical reference: set COFOROBO_SIM=native for exact physics audit')
+        if expected is not None and expected!=selected.provenance():
+            raise ValueError(f'Exact physics audit requires the recorded runtime: {expected}')
     report = load(folder/'result.json')
     seed = plan['seeds'][index]
     cfg = BareStation.draw(seed)

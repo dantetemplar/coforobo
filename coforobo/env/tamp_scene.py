@@ -184,7 +184,7 @@ class TampCycle(StationCycle):
         return self.controller.command(self.bus.read(self.data.sensordata), desired, speed)
 
     def _latch_feedback(self) -> None:
-        self.bus.latch(self.data.sensordata, self.skin.sample(self.data))
+        self.bus.latch(self.data.sensordata, self.physics.tactile(self.skin,self.data))
 
     def step(self, phase: str | np.ndarray, target: np.ndarray | None = None) -> str | bool | None:
         goal_target = phase if target is None else target

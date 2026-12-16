@@ -124,9 +124,7 @@ make stereo-bench        # stage 0: SGBM over frames
 make stereo-nets         # LAS2-H on Modal (L4)
 make probe-data          # stage 1 probe frames
 make probe-train         # RGB-D probe training
-COFOROBO_ROBOT=h2 MUJOCO_GL=egl .venv/bin/python -m unittest -v mcp_flow.test_teacher  # MCP teacher + depth
+COFOROBO_SIM=native COFOROBO_ROBOT=h2 MUJOCO_GL=egl .venv/bin/python -m unittest -v mcp_flow.test_teacher  # MCP teacher + depth
 ```
 
-GPU training runs on Modal; local tests run in `.venv`, WBC in `wbc/.venv`. (The old `accel/` was removed.)
-
-For the isolated mjlab + MuJoCo Warp 4.1 station runtime, see [physics parity and version selection](docs/mjlab-warp.md).
+Station physics defaults to **mjlab + MuJoCo Warp 4.1 on CUDA**. Run `make mjlab-install` and `make mjlab-check`, then use `wbc/.venv/bin/python` from the repository root. For historical replay use `COFOROBO_SIM=native .venv/bin/python`. See [runtime setup, validation and known contact differences](docs/mjlab-warp.md).

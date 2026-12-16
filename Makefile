@@ -1,19 +1,19 @@
-# Coforobo v3: native MuJoCo H2 + frozen stereo RGB-D + WBC-Mjlab.
+# Coforobo v3: mjlab + Warp GPU H2 + frozen stereo RGB-D + WBC-Mjlab.
 # All commands run from the repository root. No output is overwritten.
 .DEFAULT_GOAL := help
-PY = MUJOCO_GL=egl OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python
+PY = COFOROBO_SIM=native MUJOCO_GL=egl OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python
 WBC = OMP_NUM_THREADS=2 wbc/.venv/bin/python
-MJLAB_DEVICE ?= cpu
+MJLAB_DEVICE ?= cuda:0
 MJLAB_ENV = COFOROBO_ROBOT=h2 COFOROBO_SIM=mjlab COFOROBO_DEVICE=$(MJLAB_DEVICE) MUJOCO_GL=egl OPENBLAS_NUM_THREADS=1
 MJLAB = $(MJLAB_ENV) $(WBC)
-MJLAB41 = $(MJLAB_ENV) OMP_NUM_THREADS=2 uv run --project wbc --no-sync --with-requirements wbc/warp41.txt python
+MJLAB41 = $(MJLAB)
 MODAL = ~/.local/bin/modal
 DATA = out/contact_rl/v3_01/bench0
 PROBE = out/contact_rl/v3_01/probe1
 
 .PHONY: help check lock lint typecheck h2-test wbc-test v3-test stereo-bench stereo-nets probe-data probe-train fisheye-preview
 help:
-	@echo "targets: lock lint typecheck check h2-test wbc-test v3-test mjlab-install mjlab-test mjlab-check mjlab-parity mjlab41-check mjlab41-test mjlab41-parity mjlab41-record mjlab41-windows stereo-bench stereo-nets probe-data probe-train fisheye-preview replay-videos"
+	@echo "targets: lock lint typecheck check h2-test wbc-test v3-test mjlab-install mjlab-test mjlab-check mjlab-parity mjlab41-check mjlab41-test mjlab41-parity mjlab41-record mjlab41-windows mjlab-continuous stereo-bench stereo-nets probe-data probe-train fisheye-preview replay-videos"
 
 # Replay only: simulator depth is never a policy input.
 DEMO ?= out/contact_rl/bare_01/turn2_official
@@ -45,21 +45,24 @@ mjlab-test:
 mjlab-check:
 	$(MJLAB) -m coforobo.scripts.mjlab_check --device $(MJLAB_DEVICE) --balance
 
-# Experimental dependency overlay: never rewrite the supported 3.11 WBC lock.
+# Versioned targets remain aliases for historical experiment commands.
 .PHONY: mjlab41-check mjlab41-test mjlab41-parity mjlab41-record mjlab41-windows
 mjlab41-record:
-	COFOROBO_ROBOT=h2 COFOROBO_SIM=native $(PY) -m coforobo.scripts.mjlab_windows --record
+	COFOROBO_ROBOT=h2 $(PY) -m coforobo.scripts.mjlab_windows --record --case $(CASE)
 
 mjlab41-windows:
-	$(MJLAB41) -m coforobo.scripts.mjlab_windows --output out/mjlab/windows41_$(MJLAB_DEVICE).json
+	$(MJLAB41) -m coforobo.scripts.mjlab_windows --case $(CASE) $(OPTIONS)
 
 mjlab41-check:
 	$(MJLAB41) -m coforobo.scripts.mjlab_check --device $(MJLAB_DEVICE) --balance
 
 mjlab41-test:
-	$(MJLAB41) -m unittest -q coforobo.tests.test_mjlab coforobo.tests.test_bare experiments.student.test_warp_camera
+	$(MJLAB41) -m unittest -q coforobo.tests.test_mjlab coforobo.tests.test_bare coforobo.tests.test_expert experiments.student.test_warp_camera
 
-# Same thresholds for both versions; the 3.11 contact regression is intentional evidence.
+CASE ?= 2
+.PHONY: mjlab-continuous
+mjlab-continuous:
+	$(MJLAB) -m coforobo.scripts.mjlab_windows --continuous --case $(CASE) $(OPTIONS)
 PARITY_TESTS = coforobo.tests.test_bare coforobo.tests.test_granules coforobo.tests.test_press_cell coforobo.tests.test_cell coforobo.tests.test_drives coforobo.tests.test_tool_geometry
 mjlab-parity:
 	$(MJLAB) -m unittest -q $(PARITY_TESTS)

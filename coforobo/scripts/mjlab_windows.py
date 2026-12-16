@@ -16,7 +16,7 @@ from coforobo.control.dex3 import Dex3Skin
 from coforobo.control.proprio import SensorBus
 from coforobo.env.bare import BareCell, BareStation
 from coforobo.env.cap_station import CapStation
-from coforobo.physics import SplitStep
+from coforobo.physics import SplitStep, backend, device_name
 from coforobo.policy.pickup_bc import park
 from coforobo.util import digest
 
@@ -33,6 +33,13 @@ def source(case, radius_mm=0., thumb_only=False, capsules=False):
     link = json.loads((end/'source.json').read_text())
     if link['world']!=digest(start/'world.npz') or not info['teacher_ff']:
         raise ValueError('Expected matching official feed-forward source and continuation')
+    with np.load(start/'world.npz') as a, np.load(end/'world.npz') as b:
+        commands, poses, controls = [np.concatenate((a[k],b[k])) for k in ('nominal','qpos','ctrl')]
+    c,goal = build_source(info,radius_mm,thumb_only,capsules)
+    return c,goal,commands,poses,controls,info
+
+
+def build_source(info,radius_mm,thumb_only,capsules):
     cfg = station(info['domain'],radius_mm,thumb_only,capsules)
     if cfg.pulse or cfg.coffee!='columns':
         raise ValueError('Fixture requires the archived unperturbed column material')
@@ -45,16 +52,21 @@ def source(case, radius_mm=0., thumb_only=False, capsules=False):
     c.physics = SplitStep('native')
     drives.sync_servo(model,c.controller.servo)
     c.controller.servo.enable_teacher_feedforward(*legacy)
-    with np.load(start/'world.npz') as a, np.load(end/'world.npz') as b:
-        commands, poses, controls = [np.concatenate((a[k],b[k])) for k in ('nominal','qpos','ctrl')]
-    return c,goal,commands,poses,controls,info
+    return c,goal
 
 
 def continuous(case, radius_mm, thumb_only, capsules):
-    """Native compatibility gate: rerun feedback on the full nominal trajectory."""
+    c,goal,commands,_,_,_ = source(case,radius_mm,thumb_only,capsules)
+    return run_feedback(c,goal,commands,case,radius_mm,thumb_only,capsules)
+
+
+def run_feedback(c,goal,commands,case,radius_mm,thumb_only,capsules):
+    from time import monotonic
+
     from coforobo.audit.bare_score import evaluate
     from coforobo.scene.grind import CycleError
-    c,goal,commands,_,_,_ = source(case,radius_mm,thumb_only,capsules)
+    c.physics = SplitStep()
+    started = monotonic()
     failure = None
     for t,command in enumerate(commands):
         goal[c.pos] = command
@@ -64,9 +76,12 @@ def continuous(case, radius_mm, thumb_only, capsules):
             failure = str(exc)
         if failure:
             break
-        if t%5000==0:
-            print('continuous',t,flush=True)
-    return dict(case=case,radius_mm=radius_mm,thumb_only=thumb_only,capsules=capsules,engine='native',
+        if t%1000==0:
+            print('continuous',t,round(monotonic()-started,2),flush=True)
+    failed_contacts = contact_diagnostics(c) if failure=='Lost grasp or dropped tool' else []
+    return dict(case=case,radius_mm=radius_mm,thumb_only=thumb_only,capsules=capsules,engine=c.physics.name,
+                failed_contacts=failed_contacts,physics=c.physics.provenance(),
+                seconds=monotonic()-started,
                 ticks=t+1,total=len(commands),stop=failure,dose=c.dose,returned=bool(c.returned),
                 report=evaluate(c,failure))
 
@@ -264,13 +279,16 @@ def main():
             suffix += '_thumb'
         if args.case!=2:
             suffix += f'_turn{args.case}'
-        args.output = OUT.parent/f'windows41_cpu{suffix}.json'
+        device = 'cpu' if args.continuous and backend()=='native' else device_name().replace(':','')
+        args.output = OUT.parent/f'windows41_{device}{suffix}.json'
     if args.continuous:
-        path = args.output.with_name('continuous_'+args.output.name)
+        path = args.output.with_name('continuous_'+backend()+'_'+args.output.name)
         report = continuous(args.case,args.pad_radius,args.thumb_only,args.capsules)
         path.parent.mkdir(exist_ok=True,parents=True)
         path.write_text(json.dumps(report,indent=2,allow_nan=False))
         print(report,flush=True)
+        if not report['report']['physical']:
+            raise SystemExit(1)
         return
     report = {}
     for name in args.phases:

@@ -7,15 +7,14 @@ from pathlib import Path
 
 import modal
 
-from experiments.probes.modal_apps.bare_student import base_image
 from experiments.student.aligned_cloud import DEST
-from experiments.student.cloud import SOURCE, groups, mounts, run
+from experiments.student.cloud import SOURCE, groups, mounts, run, vision_base
 from experiments.student.drive_cloud import MANIFEST, OUT
 from experiments.student.split import representatives
 
 app = modal.App('coforobo-scene-transformer')
 RESULT = Path('out/student07')
-image = (base_image.pip_install('transformers==5.27.1','defm==1.1.0').pip_install('pyarrow==19.0.1')
+image = (vision_base
          .add_local_dir('coforobo','/app/coforobo',ignore=['**/__pycache__/**'])
          .add_local_dir('experiments','/app/experiments',ignore=['**/__pycache__/**'])
          .add_local_dir('h2/src','/app/h2/src',ignore=['**/__pycache__/**'])

@@ -35,7 +35,7 @@ base = (
         'PYTHONPATH': '/app:/app/h2/src',
         'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1',
         'MUJOCO_GL': 'osmesa', 'PYOPENGL_PLATFORM': 'osmesa',
-        'COFOROBO_ROBOT': 'h2',
+        'COFOROBO_ROBOT': 'h2', 'COFOROBO_SIM': 'native',  # archived CPU teacher and exact replay
     })
     .add_local_dir('coforobo', '/app/coforobo', ignore=['**/__pycache__/**'])
     .add_local_dir('h2/src', '/app/h2/src', ignore=['**/__pycache__/**'])

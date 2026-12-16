@@ -9,6 +9,8 @@ import numpy as np
 import torch
 from torch import nn
 
+from coforobo.physics import policy_device
+
 
 class RunningNorm:
     def __init__(self, dim: int) -> None:
@@ -128,7 +130,8 @@ class ExpertPolicy:
     def __init__(self, path: Path | str) -> None:
         payload = torch.load(Path(path), map_location='cpu', weights_only=True)
         cfg = NetConfig(**payload['net'])
-        self.model = ActorCritic(cfg)
+        self.device = policy_device()
+        self.model = ActorCritic(cfg).to(self.device)
         self.model.load_state_dict(payload['state'])
         self.model.eval()
         self.obs_norm = RunningNorm(cfg.obs_dim)
@@ -140,8 +143,8 @@ class ExpertPolicy:
 
     @torch.no_grad()
     def act(self, obs: np.ndarray, priv: np.ndarray) -> np.ndarray:
-        x = torch.tensor(self.obs_norm(obs), dtype=torch.float32)[None]
-        return torch.tanh(self.model.mean(x))[0].numpy().astype(np.float64)
+        x = torch.tensor(self.obs_norm(obs), dtype=torch.float32,device=self.device)[None]
+        return torch.tanh(self.model.mean(x))[0].cpu().numpy().astype(np.float64)
 
     def label(self, env) -> tuple[np.ndarray, np.ndarray]:
         """Query on a live student rollout. Return 50 Hz residual and next PD target."""
@@ -152,8 +155,8 @@ class ExpertPolicy:
 
     @torch.no_grad()
     def value(self, obs: np.ndarray, priv: np.ndarray) -> float:
-        x = torch.tensor(self.obs_norm(obs), dtype=torch.float32)[None]
-        p = torch.tensor(self.priv_norm(priv), dtype=torch.float32)[None]
+        x = torch.tensor(self.obs_norm(obs), dtype=torch.float32,device=self.device)[None]
+        p = torch.tensor(self.priv_norm(priv), dtype=torch.float32,device=self.device)[None]
         return float(self.model.value(x, p)[0])
 
 

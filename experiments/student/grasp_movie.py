@@ -14,7 +14,7 @@ app=modal.App('coforobo-grasp-movie')
 OUT=Path('out/student04')
 
 
-@app.function(image=gpu,cpu=1,memory=5376,volumes=mounts,timeout=240,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1,memory=5376,volumes=mounts,timeout=900,retries=0)
 def capture(receipt):
     import io
     from dataclasses import asdict

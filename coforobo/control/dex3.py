@@ -139,27 +139,22 @@ class Dex3Skin:
 
 
 class WarpSkin(Dex3Skin):
-    """CPU only, one world. For elliptic cones the first EFC entry is normal force."""
-    def __init__(self, sim: object) -> None:
-        super().__init__(sim.mj_model, 'robot/')  # ty: ignore[missing-attribute]
-        if (self.model.opt.cone != mj.mjtCone.mjCONE_ELLIPTIC or sim.wp_device.is_cuda  # ty: ignore[missing-attribute]
-                or sim.wp_data.nworld != 1):  # ty: ignore[missing-attribute]
-            raise ValueError('Warp tactile adapter expects one CPU world with elliptic cones')
-        self.data = sim.wp_data  # ty: ignore[missing-attribute]
+    """Batched device readout, using first EFC row for nonadhesive elliptic contacts."""
+    def __init__(self, sim, prefix: str = 'robot/') -> None:
+        super().__init__(sim.mj_model, prefix)
+        if self.model.opt.cone != mj.mjtCone.mjCONE_ELLIPTIC or self.model.flg_adhesion:
+            raise ValueError('Warp tactile projection requires nonadhesive elliptic contacts')
+        from coforobo.control.warp_skin import Projection
+        self.projection = Projection(self,sim)
+
+    def tensor(self):
+        """Return [world, hand, taxel] on the current Warp stream, valid until the next sample."""
+        from importlib import import_module
+        return import_module('warp').to_torch(self.projection.project()).view(-1,2,33)
 
     def read(self) -> np.ndarray:
-        d = self.data
-        output = np.zeros((2, 33))
-        n = int(d.nacon.numpy()[0])
-        c = d.contact
-        geoms, addresses = c.geom.numpy(), c.efc_address.numpy()
-        if n < 0 or n > len(geoms):
-            raise RuntimeError('Invalid contact buffer')
-        pos, frame = c.pos.numpy(), c.frame.numpy()
-        forces = d.efc.force.numpy()[0]
-        xpos, xmat = d.xpos.numpy()[0], d.xmat.numpy()[0]
-        for i in range(n):
-            addr = addresses[i, 0]
-            if addr >= 0:
-                self.project(output, geoms[i], pos[i], frame[i, 0], forces[addr], xpos, xmat)
-        return self.readout(output)
+        from coforobo.physics import check_capacity
+        check_capacity(self.projection.data)
+        if self.projection.data.nworld != 1:
+            raise ValueError('Use tensor() for multiple worlds')
+        return self.projection.project().numpy().reshape(2,33).copy()

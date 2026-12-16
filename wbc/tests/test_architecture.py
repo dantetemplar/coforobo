@@ -32,7 +32,8 @@ class UpstreamPolicy(unittest.TestCase):
         deps = set(data["project"]["dependencies"])
         self.assertIn("mjlab==1.6.1", deps)
         self.assertIn("wbc-mjlab==0.0.6", deps)
-        self.assertIn("warp-lang==1.14.0", deps)
+        self.assertIn("warp-lang==1.20.1", deps)
+        self.assertIn("mujoco-warp==4.1.0", deps)
 
     def test_upstream_is_not_vendored(self):
         self.assertFalse((SOURCE / "wbc_mjlab").exists())

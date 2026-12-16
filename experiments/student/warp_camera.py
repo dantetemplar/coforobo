@@ -68,7 +68,7 @@ class WarpCamera:
         import mujoco_warp as mw
         import warp as wp
 
-        from coforobo.physics import backend, simulation
+        from coforobo.physics import simulation
 
         model = copy(model)
         self.mw, self.wp = mw, wp
@@ -76,20 +76,8 @@ class WarpCamera:
         camid = configure(model,g)
         model.cam_sensorsize[camid] = (width, height)
         model.cam_intrinsic[camid] = intrinsics(g, width, height)
-        # 3.11 starts rays at the camera origin, inside the H2 head shell,
-        # and includes transparent collision-only shapes in the render BVH.
-        # Restrict only the offline render copy, never the plant's model.
-        if mw.__version__.startswith('3.11.'):
-            hidden = (model.geom_bodyid==model.cam_bodyid[camid]) | (model.geom_rgba[:,3]==0)
-            model.geom_group[hidden] = 5
-        self.sim = None
-        if backend() == 'mjlab':
-            self.sim = simulation(model, batch)
-            self.m, self.d = self.sim.wp_model, self.sim.wp_data
-        else:
-            self.m = mw.put_model(model)
-            self.d = mw.make_data(model, nworld=batch, nconmax=1, njmax=1)
-        # A boolean camera mask works with both Warp 3.11 and 4.1.
+        self.sim = simulation(model, batch)
+        self.m, self.d = self.sim.wp_model, self.sim.wp_data
         with wp.ScopedDevice(self.d.qpos.device):
             self.rc = mw.create_render_context(model, nworld=batch, cam_res=(width,height),
                                                cam_active=[i == camid for i in range(model.ncam)],
