@@ -23,6 +23,27 @@ class PhysicsSelection(unittest.TestCase):
             with self.assertRaises(ValueError):
                 device_name()
 
+    def test_contact_normal_comparison(self):
+        from coforobo.scripts.contact_parity import _add, _manifold, _normal_report
+        ref = np.array([[-.001,-.002]])
+        native,warp = _manifold(ref),_manifold(ref)
+        lookup = {(2,3):0,(4,5):1}
+        x,y = np.eye(3)[:2]
+        _add(native,lookup,0,(2,3),-.001,x)
+        _add(native,lookup,0,(4,5),-.002,y)
+        _add(warp,lookup,0,(2,3),-.0005,y)  # shallower point, not the normal to compare
+        _add(warp,lookup,0,(3,2),-.001,-x)
+        _add(warp,lookup,0,(4,5),-.002,-y)  # actual flipped normal, not swapped IDs
+        _add(warp,lookup,0,(4,5),.01,y)
+        report = _normal_report(native,warp)
+        self.assertEqual(report['count_mismatches'],1)
+        self.assertEqual(report['max_deg'],180.)
+        self.assertEqual(report['above_one_deg'],1)
+        self.assertEqual(report['mean_abs_depth_um'],0.)
+        warp[2][0,0] = 0
+        with self.assertRaises(ValueError):
+            _normal_report(native,warp)
+
     def test_explicit_engine(self):
         with patch.dict(os.environ, COFOROBO_SIM='unknown'):
             with self.assertRaises(ValueError):

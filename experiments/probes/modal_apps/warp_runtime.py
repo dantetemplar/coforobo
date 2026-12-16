@@ -25,20 +25,30 @@ runtime = (modal.Image.debian_slim(python_version='3.12')
 if modal.is_local() and (overlay:=os.environ.get('COFOROBO_EPA_OVERLAY')):
     import hashlib
 
-    from experiments.probes.warp_epa import BASE, FILE, PATCHES
-    kernel = Path(overlay)/FILE
-    digest = hashlib.sha256(kernel.read_bytes()).hexdigest()
-    if digest not in {p[2] for p in PATCHES.values()}:
-        raise ValueError(f'Unrecognised EPA overlay: {kernel}')
-    runtime = (runtime.add_local_file(kernel,'/opt/candidate_gjk.py',copy=True)
-               .run_commands('python -c "from pathlib import Path; import hashlib,importlib.metadata as md; '
-                             f'p=Path(md.distribution(\'mujoco-warp\').locate_file(\'{FILE}\')); '
-                             f'assert hashlib.sha256(p.read_bytes()).hexdigest()==\'{BASE}\'; '
-                             'src=Path(\'/opt/candidate_gjk.py\').read_bytes(); '
-                             f'assert hashlib.sha256(src).hexdigest()==\'{digest}\'; p.write_bytes(src); '
-                             'import py_compile; py_compile.compile(str(p),doraise=True)"',
-                             'python -c "from mujoco_warp._src import collision_gjk as gjk; '
-                             'assert not hasattr(gjk,\'MIN_DIST3\')"'))
+    from experiments.probes.warp_epa import BASE, FILE, NORMAL_FILES, PATCHES
+    digest = hashlib.sha256((Path(overlay)/FILE).read_bytes()).hexdigest()
+    if digest==NORMAL_FILES[FILE]:
+        files = NORMAL_FILES
+    elif digest in {p[2] for p in PATCHES.values()}:
+        files = {FILE:digest}
+    else:
+        raise ValueError(f'Unrecognised EPA overlay: {overlay}')
+    commands = []
+    for file,expected in files.items():
+        kernel = Path(overlay)/file
+        if hashlib.sha256(kernel.read_bytes()).hexdigest()!=expected:
+            raise ValueError(f'Incomplete collision overlay: {kernel}')
+        runtime = runtime.add_local_file(kernel,f'/opt/{kernel.name}',copy=True)
+        commands.append('python -c "from pathlib import Path; import hashlib,importlib.metadata as md; '
+                        f'p=Path(md.distribution(\'mujoco-warp\').locate_file(\'{file}\')); '
+                        f'assert md.version(\'mujoco-warp\')==\'4.1.0\'; '
+                        f'assert p.name!=\'collision_gjk.py\' or hashlib.sha256(p.read_bytes()).hexdigest()==\'{BASE}\'; '
+                        f'src=Path(\'/opt/{kernel.name}\').read_bytes(); '
+                        f'assert hashlib.sha256(src).hexdigest()==\'{expected}\'; p.write_bytes(src); '
+                        'import py_compile; py_compile.compile(str(p),doraise=True)"')
+    runtime = runtime.run_commands(*commands,
+        'python -c "from mujoco_warp._src import collision_gjk as gjk; '
+        'assert not hasattr(gjk,\'MIN_DIST3\')"')
 
 
 def vision_runtime():

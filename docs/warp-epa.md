@@ -20,11 +20,17 @@ inertia, commands and timestep. The default installation remains 4.1.0.
   correction for triangles on coordinate planes, **not** a blanket rule to
   treat uncertain separation as penetration. See [#1866](https://github.com/google-deepmind/mujoco_warp/pull/1866)
   for the false contacts such a blanket rule can create.
+- **EPA + CCD normals** backports [PR #1846](https://github.com/google-deepmind/mujoco_warp/pull/1846)
+  on top of #1982, without #2176. It uses the pre-speculative-contacts rebase
+  `5e4901c1` and the follow-up `f164a963`. In the two overlapping EPA hunks the
+  normal is read from `pt.face_normal` and depth from `pt.face_dist`, not reconstructed
+  from a projection. The running upper bound stopping rule remains unchanged.
 
 `experiments/probes/warp_epa.py` applies only the `collision_gjk.py` diffs to
 an isolated copy, using pinned upstream revisions and checking the SHA-256 of
 the original and each output. The other production diffs in #1982 rename scratch
-buffers passed positionally, not their layout. The stock venv is never edited.
+buffers passed positionally, not their layout. With --normals the compatible
+convex and flex callers are patched and hash-checked too. The stock venv is never edited.
 New nonstock runs include `collision_gjk_sha256` in solver provenance. Keep
 candidate archives separate from the stock archive.
 
@@ -47,6 +53,7 @@ A reference positive distance with negative Warp distance counts as spurious.
 | 4.2 | 4 | 5 | 16/18 | 16/18 |
 | 4.1 + EPA | 0 | 0 | 18/18 | 18/18 |
 | 4.1 + EPA + coplanar | 0 | 0 | 18/18 | 18/18 |
+| 4.1 + EPA + CCD normals | 0 | 0 | 18/18 | 18/18 |
 
 No spurious penetrations were detected on this corpus. Both stock releases
 missed Turn2 ticks 17236, 44880, 46425 and Turn3 tick 4094; on CUDA also Turn2
@@ -76,7 +83,41 @@ It improved the normal on a deep sphere/ellipsoid case, but an independent
 found 135 misses with the PR and 622 with that change at 24 horizon edges.
 This was a different geometry and tolerance, not Dex3. [PR #1846](https://github.com/google-deepmind/mujoco_warp/pull/1846)
 addresses normals reconstructed from near-coincident witness points. It is not
-part of #1982 or the coplanar correction, and its effect on Dex3 is unverified.
+part of #1982 or the coplanar correction.
+
+## Normal comparison
+
+Use --normals with the fixed-pose checker (requires the 4.1 native engine).
+Run native mj_collision on the recorded geom transforms, bypassing only the
+stale body BVH in this offline query. Assert every pair's presence against
+mj_geomDistance before comparing. For each shared penetrating pair choose the
+deepest point in each engine, orient both normals by geom ID and measure the
+angle. This compares actual collision frames, **not** the displacement returned
+by a distance query, which can differ from a clipped manifold normal. A count
+mismatch refers to the number of penetrating points for a shared pair.
+
+| Candidate | CPU max angle | GTX 1650 max angle | Count mismatches CPU / CUDA | Missed pairs CPU / CUDA |
+|---|---:|---:|---:|---:|
+| Stock 4.1 | 3.81477° | 3.81548° | 71 / 70 | 4 / 5 |
+| EPA | 0.20792° | 0.15703° | 0 / 0 | 0 / 0 |
+| EPA + CCD normals | 0.00000662° | 0.00000912° | 0 / 0 | 0 / 0 |
+
+The last two candidates have the same mean absolute depth error on this
+corpus. The near-zero angle measures geometric agreement, not force agreement.
+The combined overlay also passed 18/18 on Modal L4, with a maximum basket
+position discrepancy of 0.0311 mm and the same verified GJK kernel as locally.
+
+### Regression outside the finger/handle interface
+
+Re-querying the exact same 1,644 poses for the button (200 penetrating pair-frames)
+and basket rails (1,074) gave no misses or spurious pairs on GTX 1650. However,
+**stock 4.1 passed the rail comparison and both EPA overlays flipped a normal**.
+On Turn2 tick 15,672 for fork_b/basket_base native produced three contacts,
+normal +Z, deepest −10.35 µm. EPA + normals produced one contact, normal nearly
+−Z (179.658° difference), depth −11.55 µm. CPU also reproduced the inversion
+(worst tick 15,674). This is a fixed-pose regression; these are not the actual
+terminal poses of the closed-loop runs. Do not select either overlay as default.
+The --strict --normals check rejects opposite directions even if the pair exists.
 
 ## Closed-loop results are a separate gate
 
@@ -100,6 +141,23 @@ seat controller (6 N balance), the EPA build completed both **dose-only**
 checks on GTX 1650 at ticks 19,104 and 19,112. The stock kernel had already
 passed those checks. Neither test runs the remaining physical cycle.
 
+### Combined EPA + CCD normals, original finger meshes
+
+Independent attempts from reset (stock controller, no additional wrist support):
+
+| Device | Turn2 | Turn3 |
+|---|---|---|
+| CPU | 17,436: interrupted dose | 16,264: button overload |
+| GTX 1650 | 16,226: button overload | 15,691: button pressed without seated basket |
+
+No attempt lost the finger grasp first. In the CPU Turn2 failure the native
+fork gap on Warp transforms was −3.47 µm while the reported load was zero.
+The two button overloads measured 276 N (CPU Turn3) and 82 N (CUDA Turn2).
+Those faults were not waived. On GTX 1650, adding the existing tactile wrist
+support with --preload-mm 0.6 --balance-n 6 and **no finger proxies** passed
+both --dose-only gates at ticks 19,104 and 19,112. Peak corrections: 0.458 and
+0.448 mm; minimum rail loads: 1.690 and 1.998 N. Neither is a full cycle.
+
 ## Reproduction
 
 Run from the repo root, after recording the original 4.1 windows for Turn2/3
@@ -113,13 +171,14 @@ D=out/mjlab/epa-repro
 mkdir -p "$D"
 $P -m experiments.probes.warp_epa "$D/epa"
 $P -m experiments.probes.warp_epa "$D/both" --coplanar
+$P -m experiments.probes.warp_epa "$D/normals" --normals
 COFOROBO_DEVICE=cpu $P -m coforobo.scripts.contact_parity "$D/poses" --record
 # No project overrides when installing the comparison wheels.
 uv --no-config pip install --python "$P" --target "$D/42" --no-deps \
     mujoco==4.2.0 mujoco-core==4.2.0 mujoco-warp==4.2.0
 for device in cpu cuda:0; do
   export COFOROBO_DEVICE=$device
-  for variant in stock 42 epa both; do
+  for variant in stock 42 epa both normals; do
     flags=()
     if [[ $variant == 42 ]]; then flags+=(--archive-probe-42); fi
     PYTHONPATH="$D/$variant:." $P -m coforobo.scripts.contact_parity "$D/poses" \
@@ -131,10 +190,16 @@ for device in cpu cuda:0; do
   done
 done
 # --strict additionally exits nonzero for any missing or false penetration.
+PYTHONPATH="$D/normals:." $P -m coforobo.scripts.contact_parity "$D/poses" --strict --normals --check "$D/angles.json"
 PYTHONPATH="$D/epa:." $P -m coforobo.scripts.contact_parity "$D/poses" --strict --check "$D/strict.json"
+# Expected to report the inverted rail normal on the combined overlay.
+PYTHONPATH="$D/normals:." $P -m coforobo.scripts.contact_parity "$D/poses" --interface fork --normals --check "$D/fork.json"
+# Original meshes with bounded tactile wrist support. Repeat with --case 3.
+PYTHONPATH="$D/normals:." $P -m coforobo.scripts.mjlab_windows --continuous --case 2 --dose-only \
+    --preload-mm 0.6 --balance-n 6 --output "$D/normals_seat2.json"
 # Fails closed on a physical stop. Repeat for Turn3 and stock.
 PYTHONPATH="$D/epa:." $P -m coforobo.scripts.mjlab_windows --continuous --case 2 --output "$D/feedback2.json"
 # Optional paid L4 run. No deployment and no production dataset generation.
-COFOROBO_EPA_OVERLAY="$D/epa" PYTHONPATH=. modal run experiments/probes/modal_apps/mjlab_check.py \
-    --action windows --case 0 --output "$D/epa_l4.json"
+COFOROBO_EPA_OVERLAY="$D/normals" PYTHONPATH=. modal run experiments/probes/modal_apps/mjlab_check.py \
+    --action windows --case 0 --output "$D/normals_l4.json"
 ```
