@@ -1,4 +1,4 @@
-"""Pi operator for the full native station. One server, one reset, no filesystem tools."""
+"""Pi operator for the full station. One server, one reset, no filesystem tools."""
 import argparse
 import json
 import os

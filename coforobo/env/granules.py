@@ -91,6 +91,14 @@ class Granules:
         self.settled.append((i*PITCH, j*PITCH, base+height+radius, radius))
 
     def _fly(self, bed: Bed, centre: np.ndarray, rotation: np.ndarray) -> None:
+        if bed.engine=='mjlab':
+            from coforobo.env.warp_material import flight
+            remove = flight(self,bed,centre,rotation,DT,GRAVITY)
+        else:
+            remove = self._reference_flight(bed,centre,rotation)
+        self._collect(bed,remove)
+
+    def _reference_flight(self, bed: Bed, centre: np.ndarray, rotation: np.ndarray) -> np.ndarray:
         previous = self.xyz.copy()
         self.xyz += self.velocity*DT+.5*GRAVITY*DT**2
         self.velocity += GRAVITY*DT
@@ -126,6 +134,9 @@ class Granules:
                     self.xyz[lip[rim]] = centre+.035*direction+bed.lip*rotation[:, 2]
                     self.velocity[lip[rim]] = .24*direction+.12*rotation[:, 2]
                 self.incoming[lip] = False
+        return remove
+
+    def _collect(self, bed: Bed, remove: np.ndarray) -> None:
         # Only particles near a collection surface need a terrain query.
         near = np.flatnonzero((self.xyz[:, 2] < self.tray[2]+.06) & ~remove)
         for i in near:

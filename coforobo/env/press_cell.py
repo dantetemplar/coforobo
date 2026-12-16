@@ -120,12 +120,16 @@ class Grounds(ZoneBed):
             raise ValueError('Insufficient deposition')
         self.bound = True
         stress = forces/PATCH_AREA
-        height = self.surface()-FLOOR
-        ratio = np.divide(self.h, height, out=np.ones_like(height), where=height > 0)
-        cell_stress = self.batch.hardness*(900.+1300.*np.expm1(5.*(ratio-1.)))
-        resisting = np.bincount(ZONE, cell_stress*(ratio > 1.))/np.bincount(ZONE)
-        plastic = .001*np.maximum(stress-resisting, 0.)/6500.
-        self.depth = self.depth+np.minimum(plastic*(self.initial-FLOOR), .35*self.indentation)
+        if self.engine == 'mjlab':
+            from coforobo.env.warp_material import workspace
+            self.depth = workspace().compress(self,stress)
+        else:
+            height = self.surface()-FLOOR
+            ratio = np.divide(self.h, height, out=np.ones_like(height), where=height > 0)
+            cell_stress = self.batch.hardness*(900.+1300.*np.expm1(5.*(ratio-1.)))
+            resisting = np.bincount(ZONE, cell_stress*(ratio > 1.))/np.bincount(ZONE)
+            plastic = .001*np.maximum(stress-resisting, 0.)/6500.
+            self.depth = self.depth+np.minimum(plastic*(self.initial-FLOOR), .35*self.indentation)
         if not np.isfinite(self.depth).all() or np.any(self.depth >= .65*(self.initial-FLOOR)):
             raise ValueError('Material model exceeded compression range')
         return self.depth

@@ -3,7 +3,7 @@
 The exporter reads recorded trajectories from coforobo-bare:/bare_dataset_single_100,
 renders fisheye stereo (h2-rgbd-1) at 10 Hz, runs frozen LAS2-H in both directions
 for a left-right consistency mask, and writes compact student data under
-coforobo-bare:/bare_student_01/episodes/<name>/{data.npz,info.json}.
+coforobo-bare:/bare_student_warp41/episodes/<name>/{meta,data,coforobo,info.json}.
 """
 from __future__ import annotations
 
@@ -13,15 +13,16 @@ from pathlib import Path
 
 import modal
 
-from experiments.probes.modal_apps.las2 import base_image, load_las2
+from experiments.probes.modal_apps.las2 import load_las2
+from experiments.probes.modal_apps.warp_runtime import kernels, vision_runtime
 
 app = modal.App('coforobo-bare-student')
 volume = modal.Volume.from_name('coforobo-bare', create_if_missing=True)
 SOURCE = '/data/bare_dataset_single_100/episodes'
-OUT_ROOT = '/data/bare_student_01'
+OUT_ROOT = '/data/bare_student_warp41'
 
 image = (
-    base_image.add_local_dir('coforobo', '/app/coforobo', ignore=['**/__pycache__/**'])
+    vision_runtime().add_local_dir('coforobo', '/app/coforobo', ignore=['**/__pycache__/**'])
     .add_local_dir('h2/src', '/app/h2/src', ignore=['**/__pycache__/**'])
     .add_local_dir('experiments', '/app/experiments', ignore=['**/__pycache__/**'])
     .add_local_dir('data/equipment', '/app/data/equipment')
@@ -199,13 +200,14 @@ def smoke() -> dict:
 
 
 def cached_episode(dest: Path):
-    if not (dest / 'data.npz').is_file():
+    if not (dest / 'meta/info.json').is_file() or not (dest / 'data/chunk-000/episode_000000.parquet').is_file():
         return None
     try:
         info = json.loads((dest / 'info.json').read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return None
-    if info.get('episode') == dest.name and info.get('data_sha256'):
+    if (info.get('episode') == dest.name and info.get('data_sha256') and info.get('depth_source')=='las2-h'
+            and info.get('format')=='lerobot-v2.1' and info.get('renderer')=='warp' and info.get('sensor')=='cuda'):
         return info
     return None
 
@@ -230,31 +232,28 @@ def export_one(name: str, out_root: str = OUT_ROOT) -> dict:
     return _export(name, out_root, False)
 
 
-@app.function(image=image, cpu=4, memory=8192, timeout=1200, max_containers=4,
-              env={'MUJOCO_GL': 'osmesa', 'PYOPENGL_PLATFORM': 'osmesa', 'LP_NUM_THREADS': '1'},
-              volumes={'/data': volume})
+@app.function(image=image, gpu='L4', cpu=2, memory=8192, timeout=1200, max_containers=2,
+              volumes={'/data': volume,'/warp-cache':kernels})
 def export_shared(name: str, out_root: str = OUT_ROOT) -> dict:
     return _export(name, out_root, True)
 
 
 def _export(name, out_root, shared):
     setup()
-    import shutil
-
     from experiments.probes.bare_student import export_episode
     dest = Path(out_root) / 'episodes' / name
     if dest.exists():
         info = cached_episode(dest)
         if info is not None:
             return dict(status='cached', episode=name, info=info)
-        shutil.rmtree(dest)
+        raise ValueError(f'Incompatible or incomplete cache; refusing to overwrite {dest}')
     import cv2
     import torch
     cv2.setNumThreads(1)
     torch.set_num_threads(1)
     from experiments.probes.stereo_inference import shared_las2
     run = shared_las2() if shared else load_las2('H')
-    info = export_episode(Path(SOURCE) / name, dest, run, shared=shared, render_workers=4 if shared else 1, batch_size=4)
+    info = export_episode(Path(SOURCE) / name, dest, run, shared=shared, render_workers=1, batch_size=4)
     volume.commit()
     return dict(status='ok', episode=name, info=info)
 
@@ -262,7 +261,7 @@ def _export(name, out_root, shared):
 @app.local_entrypoint()
 def main(action: str = 'smoke', name: str = 'ep0000_s17950000_l0_f0',
          out_root: str = OUT_ROOT, batch: int = 8, limit: int = 0, shared: bool = False,
-         summary: str = 'out/contact_rl/bare_student_01_summary.json') -> None:
+         summary: str = 'out/contact_rl/bare_student_warp41_summary.json') -> None:
     if action == 'shared-bench':
         print(json.dumps(shared_bench.remote(), indent=2))
         return

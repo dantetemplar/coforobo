@@ -15,11 +15,11 @@ from experiments.student.split import representatives
 app = modal.App('coforobo-visual-bc01')
 data = modal.Volume.from_name('coforobo-bare')
 weights = modal.Volume.from_name('coforobo-stereopatch')
-run = modal.Volume.from_name('coforobo-visual-bc01', create_if_missing=True)
+run = modal.Volume.from_name('coforobo-visual-warp41', create_if_missing=True)
 mounts: dict = {'/data':data, '/weights':weights, '/student':run, '/warp-cache':kernels}
 ROOT = Path('/student')
 SOURCE = Path('/data/bare_dataset_single_100/episodes')
-STUDENT = Path('/data/bare_student_01/episodes')
+STUDENT = Path('/data/bare_student_warp41/episodes')
 OUT = Path('out/student01')
 SPLIT = Path(__file__).with_name('split01.json')
 EXPERT = 'out/expert/fit01/checkpoint_0024.pt'
@@ -53,7 +53,8 @@ def check(name):
     from coforobo.util import digest
     row = next(g[name] for g in groups().values() if name in g)
     info = json.loads((STUDENT/name/'info.json').read_text())
-    if (info['schema'] != 'bare-student-rgbd-1' or info['episode'] != name
+    if (info.get('renderer')!='warp' or info.get('sensor')!='cuda' or info.get('depth_source')!='las2-h'
+            or info['schema'] != 'bare-student-rgbd-1' or info['episode'] != name
             or any(info[k] != v for k,v in row.items())
             or info['source']['result_sha256'] != digest(SOURCE/name/'result.json')):
         raise ValueError(f'Bad provenance: {name}')
@@ -70,8 +71,9 @@ def compatibility(name: str, physical: bool):
     start = time.monotonic()
     info = check(name)
     path = ROOT/'refs'/(name+'.npz')
-    with np.load(STUDENT/name/'data.npz') as data, np.load(SOURCE/name/'world.npz') as world:
-        desired = data['desired']
+    from coforobo.lerobot21 import Recording
+    with np.load(SOURCE/name/'world.npz') as world:
+        desired = Recording(STUDENT/name).desired
         np.testing.assert_array_equal(desired, world['nominal'].astype('f'))
     if not path.exists():
         tmp = Path('/tmp')/(name+'.npz')

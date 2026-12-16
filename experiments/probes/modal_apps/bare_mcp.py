@@ -9,8 +9,8 @@ Run a bounded dataset wave from local:
 
 The MCP endpoint is https://<app>--serve.modal.run/mcp (printed by modal deploy).
 Each serve container holds one BareLab session; tokens/episodes are stored in the
-coforobo-bare Volume under /data/live. Batch workers write full episodes under
-/data/bare_dataset_100/episodes on the same volume.
+coforobo-bare Volume under /data/live_warp41. Batch workers write full episodes under
+/data/bare_warp41_100/episodes on the same volume.
 """
 from __future__ import annotations
 
@@ -20,23 +20,17 @@ from pathlib import Path
 
 import modal
 
+from experiments.probes.modal_apps.warp_runtime import kernels, runtime
+
 app = modal.App('coforobo-bare')
 volume = modal.Volume.from_name('coforobo-bare', create_if_missing=True)
-DATASET_DIR = '/data/bare_dataset_100'
+DATASET_DIR = '/data/bare_warp41_100'
 
+mounts = {'/data': volume, '/warp-cache': kernels}
 base = (
-    modal.Image.debian_slim(python_version='3.12')
-    .apt_install('libgl1', 'libglib2.0-0', 'libosmesa6', 'bubblewrap', 'util-linux')
-    .pip_install(
-        'numpy==2.5.5', 'scipy==1.18.1', 'mujoco==4.1.0', 'trimesh==4.12.2',
-        'opencv-python-headless', 'pillow', 'mcp>=1.20,<2', 'av', 'pyarrow',
-    )
-    .env({
-        'PYTHONPATH': '/app:/app/h2/src',
-        'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1',
-        'MUJOCO_GL': 'osmesa', 'PYOPENGL_PLATFORM': 'osmesa',
-        'COFOROBO_ROBOT': 'h2', 'COFOROBO_SIM': 'native',  # archived CPU teacher and exact replay
-    })
+    runtime.apt_install('bubblewrap', 'util-linux')
+    .pip_install('pillow', 'mcp>=1.20,<2')
+    .env({'PYOPENGL_PLATFORM':'egl','MKL_NUM_THREADS':'1'})
     .add_local_dir('coforobo', '/app/coforobo', ignore=['**/__pycache__/**'])
     .add_local_dir('h2/src', '/app/h2/src', ignore=['**/__pycache__/**'])
     .add_local_dir('mcp_flow', '/app/mcp_flow', ignore=['**/__pycache__/**'])
@@ -67,8 +61,8 @@ def setup():
             target.symlink_to(Path('/app/h2/src/coforobo_h2/assets') / subdir, target_is_directory=True)
 
 
-@app.function(image=base, cpu=1, memory=6144, timeout=1200, retries=0, max_containers=40,
-              volumes={'/data': volume})
+@app.function(image=base, gpu='L4', cpu=1, memory=12288, timeout=1200, retries=0, max_containers=2,
+              volumes=mounts)
 def run_cid(cid: int, seed_start: int) -> dict:
     setup()
     from experiments.probes.bare_dataset_stream import make_cluster, run_cluster
@@ -79,7 +73,7 @@ def run_cid(cid: int, seed_start: int) -> dict:
     return result
 
 
-@app.function(image=base, cpu=1, memory=4096, timeout=120, volumes={'/data': volume})
+@app.function(image=base, gpu='L4', cpu=1, memory=12288, timeout=120, volumes=mounts)
 def debug_server() -> dict:
     setup()
     import socket
@@ -111,18 +105,18 @@ def debug_server() -> dict:
     return result
 
 
-@app.function(image=base, cpu=2, memory=8192, timeout=3600, max_containers=1,
-              volumes={'/data': volume})
+@app.function(image=base, gpu='L4', cpu=2, memory=12288, timeout=3600, max_containers=1,
+              volumes=mounts)
 @modal.asgi_app()
 def serve():
     setup()
     import time
 
     from mcp_flow.bare import BareLab, build_server
-    cfg = Path('/data/live/config.json')
+    cfg = Path('/data/live_warp41/config.json')
     config = json.loads(cfg.read_text()) if cfg.exists() else {}
     seed = int(config.get('seed', os.getenv('BARE_SEED', '17876031')))
-    folder = Path(config.get('folder') or f'/data/live/seed_{seed}_{int(time.time())}')
+    folder = Path(config.get('folder') or f'/data/live_warp41/seed_{seed}_{int(time.time())}')
     folder.mkdir(parents=True, exist_ok=True)
     lab = BareLab(folder, seed)
     inner = build_server(lab, stateless_http=True, disable_dns_rebinding=True).streamable_http_app()
@@ -139,7 +133,7 @@ def serve():
     return app
 
 
-@app.function(image=base, cpu=1, memory=4096, timeout=300, volumes={'/data': volume})
+@app.function(image=base, gpu='L4', cpu=1, memory=12288, timeout=300, volumes=mounts)
 def compute_smoke() -> dict:
     setup()
     import tempfile
@@ -162,7 +156,7 @@ def compute_smoke() -> dict:
     return result
 
 
-@app.function(image=base, cpu=1, memory=4096, timeout=180)
+@app.function(image=base, gpu='L4', cpu=1, memory=12288, timeout=180,volumes=mounts)
 def smoke() -> dict:
     setup()
     from experiments.probes.bare_dataset_stream import _setup
@@ -171,17 +165,17 @@ def smoke() -> dict:
                 has_bwrap=bool(__import__('shutil').which('bwrap')))
 
 
-@app.function(image=base, cpu=24, memory=49152, timeout=7200, max_containers=1,
-              volumes={'/data': volume})
+@app.function(image=base, gpu='L4', cpu=2, memory=12288, timeout=7200, max_containers=1,
+              volumes=mounts)
 def run_batch(target: int = 100, max_clusters: int = 80, start_cid: int = 0,
-              seed_start: int = 17950000, workers: int = 16,
-              dataset_dir: str = '/data/bare_dataset_single_100') -> dict:
-    """One Modal container, many worker processes: reuse the instance across clusters."""
+              seed_start: int = 17950000, workers: int = 1,
+              dataset_dir: str = '/data/bare_warp41_single_100') -> dict:
+    """One Modal container, one CUDA owner: reuse the instance across clusters."""
     setup()
-    import multiprocessing
     import time
-    from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+    from concurrent.futures import FIRST_COMPLETED, wait
 
+    from coforobo.physics import simulation_pool
     from experiments.probes.bare_dataset_stream import make_cluster, run_cluster
 
     root = Path(dataset_dir)
@@ -200,13 +194,14 @@ def run_batch(target: int = 100, max_clusters: int = 80, start_cid: int = 0,
     stop = start_cid + max_clusters
     rows = []
     pending = {}
-    ctx = multiprocessing.get_context('fork')
+    if workers != 1:
+        raise ValueError('One worker per CUDA container')
 
     def submit(pool, c):
         task = make_cluster(c, seed_start, ep)
         pending[pool.submit(run_cluster, task)] = task
 
-    with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+    with simulation_pool(workers) as pool:
         while len(pending) < workers and cid < stop and ok < target:
             submit(pool, cid)
             cid += 1
@@ -248,10 +243,10 @@ def run_batch(target: int = 100, max_clusters: int = 80, start_cid: int = 0,
 
 @app.local_entrypoint()
 def batch(start_cid: int = 0, target: int = 100, max_clusters: int = 80,
-          seed_start: int = 17950000, workers: int = 16,
-          dataset_dir: str = '/data/bare_dataset_single_100',
-          out: str = 'out/contact_rl/bare_dataset_100_modal_summary.json') -> None:
-    """Run the whole batch in one Modal container with worker processes (reused instance)."""
+          seed_start: int = 17950000, workers: int = 1,
+          dataset_dir: str = '/data/bare_warp41_single_100',
+          out: str = 'out/contact_rl/bare_warp41_100_modal_summary.json') -> None:
+    """Run the whole batch in one Modal container with a reusable CUDA context."""
     summary = run_batch.remote(target=target, max_clusters=max_clusters, start_cid=start_cid,
                                seed_start=seed_start, workers=workers, dataset_dir=dataset_dir)
     dest = Path(out)

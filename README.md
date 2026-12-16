@@ -104,7 +104,7 @@ no privileged inputs, and independent audits.
 - `coforobo/teacher/` — privileged teachers, IK references and label generation.
 - `coforobo/expert/` — [Stage 1b hybrid PPO teacher](journal/2026-12-15-hybrid-expert.md), fixed pelvis, training and DAgger labels only. [PPO 02 comparison](journal/2026-12-16-ppo02.md) and [contact residuals, recovery and aligned labels](journal/2026-12-16-contact-ppo03.md).
 - `coforobo/audit/` — protocols, replay, clearance/support/report checks, video.
-- `coforobo/{paths,util,config,dataset}.py` — paths, hashing/json helpers, task constants, IL dataset.
+- `coforobo/{paths,util,config,dataset,lerobot21}.py` — paths, hashing/json helpers, task constants, [LeRobot v2.1 training datasets](docs/lerobot-v21.md).
 - `coforobo/tests/` — core tests, including architecture guards.
 - `experiments/probes/` — probes, benchmarks, Modal matcher.
 - `mcp_flow/` — restored MCP teacher for the paused MuJoCo H2: live external views, stereo depth maps, actions/replay.
@@ -124,7 +124,7 @@ make stereo-bench        # stage 0: SGBM over frames
 make stereo-nets         # LAS2-H on Modal (L4)
 make probe-data          # stage 1 probe frames
 make probe-train         # RGB-D probe training
-COFOROBO_SIM=native COFOROBO_ROBOT=h2 MUJOCO_GL=egl .venv/bin/python -m unittest -v mcp_flow.test_teacher  # MCP teacher + depth
+make mcp-test  # deterministic mjlab teacher, undo, depth and independent replay
 ```
 
-Station physics defaults to **mjlab + MuJoCo Warp 4.1 on CUDA**. Run `make mjlab-install` and `make mjlab-check`, then use `wbc/.venv/bin/python` from the repository root. For historical replay use `COFOROBO_SIM=native .venv/bin/python`. See [runtime setup, validation and known contact differences](docs/mjlab-warp.md).
+Station physics defaults to **mjlab + MuJoCo Warp 4.1 on CUDA**. Run `make mjlab-install` and `make mjlab-check`, then use `.venv/bin/python` from the repository root. For historical replay use `COFOROBO_SIM=native .venv/bin/python`. See [runtime setup, validation and known contact differences](docs/mjlab-warp.md).

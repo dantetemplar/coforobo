@@ -130,7 +130,9 @@ class BareRun:
         initial = park(self.model)
         initial[self.model.joint('head_pitch_joint').qposadr.item()] = .82
         self.initial = initial
+        from coforobo.physics import SplitStep
         self.cell = BareCell(self.cfg, self.model, self.bed, initial)
+        self.cell.physics = SplitStep(deterministic=True)
         drives.sync_servo(self.model, self.cell.controller.servo)
         self.cell.controller.servo.enable_teacher_feedforward(legacy_kp, legacy_kd)
         self.robot = self.cell.controller.state.model
@@ -468,6 +470,7 @@ class BareRun:
         info = dict(scope='mcp-bare-free', server='bare-free-2', tool=VERSION, seed=self.seed,
                     branch=self.branch, discarded=discarded_to is not None, rewind_to_ms=discarded_to,
                     domain=json.loads(json.dumps(asdict(self.cfg))), mujoco=mj.__version__,
+                    physics=self.cell.physics.provenance(),
                     drives='unitree_rl_lab/teacher_ff', privileged='oracle-pose-1', actions=self.actions,
                     note=note[:2000], failure=failure, samples=n)
         with (dest / 'world.npz').open('xb') as f:

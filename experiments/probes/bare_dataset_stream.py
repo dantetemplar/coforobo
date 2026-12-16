@@ -11,7 +11,7 @@ import argparse
 import json
 import os
 import time
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, wait
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,7 @@ from scipy.spatial.transform import Rotation
 from coforobo.audit.bare_score import evaluate as score
 from coforobo.env.bare import VERSION, BareCell, BareStation
 from coforobo.env.press_cell import Station
+from coforobo.physics import simulation_pool
 from coforobo.policy.pickup_bc import park
 from coforobo.teacher.bare_finish_teacher import Continuation
 from coforobo.teacher.bare_landing import filter_turn, plan
@@ -174,7 +175,7 @@ def _save_episode(dest: Path, cell: BareCell, cfg: BareStation, params: dict[str
         tool=VERSION,
         seed=int(params["seed"]),
         domain=clean(asdict(cfg)),
-        mujoco=mj.__version__,
+        mujoco=mj.__version__, physics=cell.physics.provenance(),
         drives="unitree_rl_lab/teacher_ff",
         privileged="oracle-pose-1",
         failure=None,
@@ -418,7 +419,7 @@ def main() -> None:
         next_cid = max(next_cid, int(st.get("next_cid", 0)))
     attempts = 0
     pending: dict[Any, dict[str, Any]] = {}
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+    with simulation_pool(args.workers) as pool:
         while ok < args.target and next_cid < args.max_clusters:
             while len(pending) < args.workers and next_cid < args.max_clusters:
                 task = make_cluster(next_cid, args.seed_start, ep_dir)

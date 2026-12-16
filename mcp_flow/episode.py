@@ -15,6 +15,7 @@ from coforobo.env.demo import reset_scene
 from coforobo.env.station import StationCycle
 from coforobo.perception.head_camera import COLS, ROWS, capture
 from coforobo.policy.pickup_bc import place
+from coforobo.rendering import head_renderer
 from coforobo.scene.grind import CycleError
 from coforobo.scene.grinder_fork import VERSION as FORK
 from coforobo.scene.pickup import SCENE
@@ -68,13 +69,15 @@ class Episode:
         self.hand = Hand(controller.state.model)
         initial = model.qpos0.copy()
         initial[:52] = self.hand.target
+        from coforobo.physics import SplitStep
         self.cycle = Cycle(model, initial, controller)
+        self.cycle.physics = SplitStep(deterministic=True)
         if (model.opt.timestep != .001 or model.nq != 67 or model.joint('portafilter').qposadr.item() != 53
                 or model.joint('tamper_free').qposadr.item() != 60):
             raise ValueError('Expected 1 kHz H2 pickup world')
         self.start_z = initial[55]
         self.camera = mj.MjData(model)  # forward() must not perturb the solver or sensor latches
-        self.renderer = mj.Renderer(model, height=ROWS, width=COLS)
+        self.renderer = head_renderer(model)
         self.frame_tick = -1
         self.depth_m = np.full((ROWS, COLS), np.nan, dtype='f')
         self.depth_valid = np.zeros((ROWS, COLS), dtype=bool)
@@ -86,7 +89,7 @@ class Episode:
         save_json(folder/'initial.json', dict(seed=seed, scene=pose.tolist(), qpos=initial.tolist(), portafilter=VERSION,
                   tamper=tamper.VERSION, fork=FORK, drives='unitree_rl_lab/teacher_ff',
                   teacher_inputs=['external_camera', 'object_pose', 'stereo_depth'],
-                  mujoco=mj.__version__, sensor_order=JOINTS, dt=.001, camera_period_ms=100,
+                  mujoco=mj.__version__, physics=self.cycle.physics.provenance(), sensor_order=JOINTS, dt=.001, camera_period_ms=100,
                   actuator_order=[model.actuator(i).name for i in range(model.nu)],
                   sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                           for p in (SCENE, SCENE.parent/'wbc_pickup_h2.xml', WEIGHTS, SOURCE)}))

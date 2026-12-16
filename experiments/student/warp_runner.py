@@ -62,7 +62,7 @@ def native_trial(model,g,q,width):
         cam = EGLCamera(copy(model),g,width,g.height if width==g.width else width*3//4)
         render = cam.frame
     else:
-        cam = Eyes(copy(model),g)
+        cam = Eyes(copy(model),g,renderer='egl')
         sensor = SyntheticCamera(cam)
         fields = np.zeros(812)
         def render(pos):

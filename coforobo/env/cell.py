@@ -224,6 +224,8 @@ class Cell(TampCycle):
         goal_target = phase if target is None else target
         if not isinstance(goal_target, np.ndarray):
             raise TypeError('Missing target')
+        # Explicit reference replays can differ from the process default.
+        self.powder.engine = self.physics.name
         t = len(self.trace['ctrl'])
         if self.domain.pulse:
             name, start, duration, fx, fy = self.domain.pulse

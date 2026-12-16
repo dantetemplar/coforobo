@@ -30,7 +30,12 @@ def audit(folder):
         drives.apply(model)
     place(model, initial['scene'][:3])
     data = mj.MjData(model)
-    physics = SplitStep()
+    recorded = initial.get('physics')
+    physics = SplitStep(deterministic=recorded.get('deterministic') if recorded else None)
+    if recorded is None and physics.name!='native':
+        raise ValueError('Historical replay requires COFOROBO_SIM=native')
+    if recorded is not None and recorded!=physics.provenance():
+        raise ValueError(f'Exact replay requires {recorded}')
     dofs = model.jnt_dofadr[model.actuator_trnid[:, 0]]
     data.qpos[:] = initial['qpos']
     tick = 0
@@ -44,7 +49,10 @@ def audit(folder):
                 raise ValueError(f'Gap in {path}')
             desired = telemetry['desired']
             np.testing.assert_array_equal(desired, np.load(path/'planned.npy')[:len(commands)])
-            np.testing.assert_array_equal(commands, np.clip(telemetry['command'], *model.actuator_ctrlrange.T))
+            expected = np.clip(telemetry['command'], *model.actuator_ctrlrange.T)
+            if physics.name=='mjlab':
+                expected = expected.astype(np.float32)
+            np.testing.assert_array_equal(commands, expected)
             before = np.empty((len(commands), model.nq))
             for i, ctrl in enumerate(commands):
                 before[i] = data.qpos

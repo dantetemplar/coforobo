@@ -126,9 +126,14 @@ def rectify(geometry: Geometry, linear: np.ndarray) -> np.ndarray:
     return np.rint(fe.to_srgb(small)*255).astype(np.uint8)
 
 
+def sensor_backend() -> str:
+    from coforobo.physics import policy_device
+    return os.environ.get('COFOROBO_SENSOR',policy_device().split(':')[0])
+
+
 class Eyes:
     """Renders both eyes; returns rectified left/right 8-bit sRGB images."""
-    def __init__(self, model: mj.MjModel, geometry: Geometry | None = None) -> None:
+    def __init__(self, model: mj.MjModel, geometry: Geometry | None = None, *, renderer: str | None = None) -> None:
         self.model = model
         self.g = geometry or Geometry()
         self.data = mj.MjData(model)
@@ -145,15 +150,34 @@ class Eyes:
         self.quats = np.array(quats)
         vis = model.vis.global_
         vis.offwidth, vis.offheight = max(vis.offwidth, self.g.rw), max(vis.offheight, self.g.rh)
+        from coforobo.physics import policy_device
+        from coforobo.rendering import render_backend
+        device = policy_device()
+        renderer = render_backend() if renderer is None else renderer
+        sensor = sensor_backend()
+        if renderer not in ('warp','egl') or sensor not in ('cpu','cuda'):
+            raise ValueError('Expected COFOROBO_RENDER=warp|egl and COFOROBO_SENSOR=cuda|cpu')
         self.sensor = None
-        if os.environ.get('COFOROBO_SENSOR') == 'cuda':
+        if sensor=='cuda':
             from coforobo.perception.stereo_torch import TensorSensor
-            self.sensor = TensorSensor(self.g)
-        self.view = SurfaceView(mj.Renderer(model, height=self.g.rh, width=self.g.rw))
+            self.sensor = TensorSensor(self.g,device if device.startswith('cuda') else 'cuda:0')
+        self.warp = None
+        self.view = None
+        if renderer=='warp':
+            from coforobo.perception.warp_stereo import WarpStereo
+            self.warp = WarpStereo(model,self.ids,self.quats,self.g)
+        else:
+            self.view = SurfaceView(mj.Renderer(model, height=self.g.rh, width=self.g.rw))
 
     def _render(self, qpos: np.ndarray, height: np.ndarray, dose: float, tick: int,
                 kind: str | None = None, particles: np.ndarray | None = None) -> list[np.ndarray]:
         m, g = self.model, self.g
+        if self.warp is not None:
+            frames = self.warp.capture(qpos,height,dose,tick,particles,kind)
+            if kind in ('depth','segmentation'):
+                return frames
+            return list(frames.cpu().numpy())
+        assert self.view is not None
         self.view.set(m, height, dose, tick, particles)
         saved = m.cam_quat[self.ids].copy(), m.cam_fovy[self.ids].copy()
         r = self.view.renderer
@@ -182,6 +206,8 @@ class Eyes:
         """Rectified left and right over the matching grid (width + margin)."""
         g = self.g
         analog = fe.gain(noise)
+        if self.warp is not None and self.sensor is not None:
+            return self.sensor.pair(self.warp.capture(qpos,height,dose,tick,particles),analog,rng)
         raw = self._render(qpos, height, dose, tick, particles=particles)
         if self.sensor is not None:
             return self.sensor.pair(raw, analog, rng)
@@ -195,6 +221,11 @@ class Eyes:
               tick: int) -> tuple[np.ndarray, np.ndarray]:
         """Evaluation only: rectified-frame z (m) and segmentation (geom id) of the left eye."""
         g = self.g
+        if self.warp is not None:
+            # Calibration probes inspect the camera and basket transforms after truth().
+            self.data.qpos[:] = qpos
+            mj.mj_kinematics(self.warp.model,self.data)
+            mj.mj_camlight(self.warp.model,self.data)
         depth, = self._render(qpos, height, dose, tick, 'depth')
         seg, = self._render(qpos, height, dose, tick, 'segmentation')
         inside = (g.truthx >= 0) & (g.truthx < g.rw) & (g.truthy >= 0) & (g.truthy < g.rh)
@@ -204,7 +235,10 @@ class Eyes:
         return z.astype('f'), ids.astype(np.int32)
 
     def close(self) -> None:
-        self.view.close()
+        if self.warp is not None:
+            self.warp.close()
+        if self.view is not None:
+            self.view.close()
 
 
 def sgbm(left: np.ndarray, right: np.ndarray, block: int = 5,

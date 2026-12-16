@@ -1,15 +1,19 @@
 # Station physics: mjlab + MuJoCo Warp
 
 The station, teacher and expert default to **mjlab on cuda:0**. There is no
-implicit CPU or native fallback. Keep the root .venv for exact historical audits
-with COFOROBO_SIM=native. Never mix new trajectories into historical caches.
+implicit CPU or native fallback. The root .venv includes the same CUDA stack
+as the WBC runtime. Use COFOROBO_SIM=native for exact historical audits only.
+New trajectories and camera caches must not overwrite archived training data.
 
 ## Reproduction
 
 Run from the repository root with H2 assets and prepared pickup models:
 
 ```sh
-make mjlab-install       # wbc/.venv, CUDA PyTorch, locked station + WBC dependencies
+make mjlab-install       # .venv and wbc/.venv, locked CUDA stack, MCP teacher
+make check               # primary CUDA checks, including material and stereo
+make reference-test      # explicit native comparisons
+make mcp-test            # deterministic branch and telemetry replay
 make mjlab-check         # native vs Warp, including floating balance
 make mjlab41-test        # split steps, resets, forces, bed changes, camera calibration
 make mjlab-parity        # mechanical tests including the hand tool rig
@@ -22,9 +26,10 @@ PYTHONPATH=. modal run --detach experiments/probes/modal_apps/mjlab_check.py --a
 
 For CPU debugging use MJLAB_DEVICE=cpu for both make mjlab-install and the
 chosen target, or COFOROBO_DEVICE=cpu for a direct Python invocation. CPU
-physics is still mjlab. The root Makefile reference tests explicitly select native.
+physics is still mjlab. Both lockfiles target Linux x86-64, Python 3.12.
+The root environment always installs CUDA-capable PyTorch, even for CPU debugging.
 
-The WBC lock overrides mjlab 1.6.1's declared MuJoCo/MJWarp 3.11 pins with 4.1.0
+Both locks override mjlab 1.6.1's declared MuJoCo/MJWarp 3.11 pins with 4.1.0
 and pins warp-lang 1.20.1. This combination is **not supported upstream**.
 The comparison below is historical; the current lock no longer installs 3.11.
 
@@ -80,9 +85,22 @@ contact forces or changes to geometry or tolerances were used to pass on 4.1.
   the 4.1 exporter can address stale rows after contact counts change. The solver's
   own data and collision/force buffers are not modified. Host consumers requiring
   island diagnostics must not use this mirror.
-- `experiments/student/warp_camera.py` uses mjlab buffers in the selected runtime.
-  The camera is for empty-basket offline replay; dynamic coffee rendering and
-  native audit archives are not migrated by this switch.
+- `coforobo/env/warp_material.py` runs float64 column flux, swept free flight,
+  rim deflection and the Grounds compression law on Warp. A gather pass avoids
+  atomic mass updates. Emission RNG, serial terrain/pile settlement and the
+  mass ledger stay on the host. A thread-local workspace never owns reset state.
+- `coforobo/perception/warp_stereo.py` uses mjlab kinematics and a private
+  render-only Warp BVH for the two real head views, loose columns and moving
+  packets. Reference camera geometry comes from the same CoffeeSurface batches.
+  COFOROBO_RENDER=egl selects the explicit OpenGL comparison path. Synthetic
+  rectified depth in experiments/student/warp_camera.py remains an offline probe.
+  On a fixed H2 pose, 99.62% of rectified pixels were within 1 cm of EGL and
+  segmentation matched at 99.95%. Shading differs (mean RGB absolute error
+  about 26/255), so archived checkpoints still require visual revalidation.
+- MCP actions and undo use deterministic step graphs. Local dataset workers
+  serialize CUDA simulations instead of forking GPU contexts. Offline inspection
+  and movie cameras still use OpenGL. See [LeRobot v2.1](lerobot-v21.md) for
+  the data format; raw physical audit records remain separate.
 
 ## GPU replay and phase checks
 

@@ -1,5 +1,6 @@
 """Transfer motor targets to the WBC environment; never set the holder pose."""
 import argparse
+import os
 
 import numpy as np
 import torch
@@ -80,7 +81,7 @@ def evaluate(env, full, source="pickup", clip_path=PICK_CLIP):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--full", action="store_true", help="Continue after lifting")
-    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--device", default=os.environ.get("COFOROBO_DEVICE", "cuda:0"))
     parser.add_argument("--source", choices=("pickup", "vision", "retry"), default="pickup")
     args = parser.parse_args()
     cfg = load_env_cfg(PICK_TASK, play=True)

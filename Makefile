@@ -1,11 +1,12 @@
 # Coforobo v3: mjlab + Warp GPU H2 + frozen stereo RGB-D + WBC-Mjlab.
 # All commands run from the repository root. No output is overwritten.
 .DEFAULT_GOAL := help
-PY = COFOROBO_SIM=native MUJOCO_GL=egl OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python
+PY = $(MJLAB_ENV) OMP_NUM_THREADS=1 .venv/bin/python
+REFERENCE = COFOROBO_SIM=native COFOROBO_ROBOT=h2 MUJOCO_GL=egl OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python
 WBC = OMP_NUM_THREADS=2 wbc/.venv/bin/python
 MJLAB_DEVICE ?= cuda:0
 MJLAB_ENV = COFOROBO_ROBOT=h2 COFOROBO_SIM=mjlab COFOROBO_DEVICE=$(MJLAB_DEVICE) MUJOCO_GL=egl OPENBLAS_NUM_THREADS=1
-MJLAB = $(MJLAB_ENV) $(WBC)
+MJLAB = $(PY)
 MJLAB41 = $(MJLAB)
 MODAL = ~/.local/bin/modal
 DATA = out/contact_rl/v3_01/bench0
@@ -13,7 +14,7 @@ PROBE = out/contact_rl/v3_01/probe1
 
 .PHONY: help check lock lint typecheck h2-test wbc-test v3-test stereo-bench stereo-nets probe-data probe-train fisheye-preview
 help:
-	@echo "targets: lock lint typecheck check h2-test wbc-test v3-test mjlab-install mjlab-test mjlab-check mjlab-parity mjlab41-check mjlab41-test mjlab41-parity mjlab41-record mjlab41-windows mjlab-continuous stereo-bench stereo-nets probe-data probe-train fisheye-preview replay-videos"
+	@echo "targets: lock lint typecheck check reference-test mcp-test lerobot21 h2-test wbc-test v3-test mjlab-install mjlab-test mjlab-check mjlab-parity mjlab41-check mjlab41-test mjlab41-parity mjlab41-record mjlab41-windows mjlab-continuous stereo-bench stereo-nets probe-data probe-train fisheye-preview replay-videos"
 
 # Replay only: simulator depth is never a policy input.
 DEMO ?= out/contact_rl/bare_01/turn2_official
@@ -23,10 +24,10 @@ replay-videos:
 	$(PY) -m experiments.eval.demo_video $(DEMO) $(VIDEO) $(if $(DURATION_MS),--duration-ms $(DURATION_MS))
 
 lint:
-	uv run ruff check --no-cache h2 wbc coforobo experiments
+	uv run --no-sync ruff check --no-cache h2 wbc coforobo experiments
 
 typecheck:
-	uv run ty check coforobo h2
+	uv run --no-sync ty check coforobo h2
 
 lock:
 	uv lock --check
@@ -37,10 +38,11 @@ h2-test:
 
 .PHONY: mjlab-install mjlab-test mjlab-check mjlab-parity
 mjlab-install:
+	uv sync --frozen --extra teacher
 	uv sync --project wbc --frozen --extra station --extra $(if $(filter cuda%,$(MJLAB_DEVICE)),cu128,cpu)
 
 mjlab-test:
-	$(MJLAB) -m unittest -q coforobo.tests.test_mjlab experiments.student.test_warp_camera
+	$(MJLAB) -m unittest -q coforobo.tests.test_mjlab coforobo.tests.test_warp_material coforobo.tests.test_warp_stereo experiments.student.test_warp_camera
 
 mjlab-check:
 	$(MJLAB) -m coforobo.scripts.mjlab_check --device $(MJLAB_DEVICE) --balance
@@ -48,7 +50,7 @@ mjlab-check:
 # Versioned targets remain aliases for historical experiment commands.
 .PHONY: mjlab41-check mjlab41-test mjlab41-parity mjlab41-record mjlab41-windows
 mjlab41-record:
-	COFOROBO_ROBOT=h2 $(PY) -m coforobo.scripts.mjlab_windows --record --case $(CASE)
+	$(REFERENCE) -m coforobo.scripts.mjlab_windows --record --case $(CASE)
 
 mjlab41-windows:
 	$(MJLAB41) -m coforobo.scripts.mjlab_windows --case $(CASE) $(OPTIONS)
@@ -74,10 +76,22 @@ wbc-test:
 	$(WBC) -m unittest discover -s wbc/tests -q
 
 v3-test:
-	$(PY) -m unittest -q coforobo.tests.test_fisheye coforobo.tests.test_drives coforobo.tests.test_press_cell coforobo.tests.test_tool_geometry coforobo.tests.test_finger_caps coforobo.tests.test_seat_support coforobo.tests.test_bare coforobo.tests.test_cell coforobo.tests.test_cell_data coforobo.tests.test_press coforobo.tests.test_tamp coforobo.tests.test_held_press coforobo.tests.test_structure coforobo.tests.test_video coforobo.tests.test_granules
+	$(PY) -m unittest -q coforobo.tests.test_fisheye coforobo.tests.test_drives coforobo.tests.test_press_cell coforobo.tests.test_tool_geometry coforobo.tests.test_finger_caps coforobo.tests.test_seat_support coforobo.tests.test_bare coforobo.tests.test_cell coforobo.tests.test_cell_data coforobo.tests.test_lerobot21 coforobo.tests.test_press coforobo.tests.test_tamp coforobo.tests.test_held_press coforobo.tests.test_structure coforobo.tests.test_video coforobo.tests.test_granules
 	ruff check --no-cache h2/src h2/tests wbc/src coforobo experiments
 
-check: lock h2-test wbc-test v3-test
+check: lock h2-test wbc-test v3-test mjlab-test
+
+.PHONY: reference-test mcp-test lerobot21
+mcp-test:
+	$(PY) -m unittest -q mcp_flow.test_bare mcp_flow.test_teacher
+
+LEROBOT_ROOT ?= out/lerobot/h2-coffee-v21
+LEROBOT_INPUT ?= out/contact_rl
+lerobot21:
+	$(PY) -m coforobo.scripts.lerobot21 $(LEROBOT_ROOT) $(LEROBOT_INPUT)
+
+reference-test:
+	$(MAKE) v3-test PY="$(REFERENCE)"
 
 # Stage 0: stereo depth benchmark on development turn episodes (renderer truth only used for scoring).
 stereo-bench:

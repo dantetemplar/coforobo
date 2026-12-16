@@ -1,5 +1,6 @@
 """Check registration, indexing and a live rollout through WBC's motion command."""
 import argparse
+import os
 from dataclasses import asdict
 
 import numpy as np
@@ -102,7 +103,7 @@ def evaluate(env, clip, cycle, steps, clone=False, name="grind", checkpoint=None
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--device", default=os.environ.get("COFOROBO_DEVICE", "cuda:0"))
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--cycle", action="store_true")
     policy = parser.add_mutually_exclusive_group()

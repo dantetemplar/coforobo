@@ -15,7 +15,7 @@ app=modal.App('coforobo-grasp04')
 OUT=Path('out/student04')
 
 
-@app.function(image=gpu,cpu=1,memory=4096,volumes=mounts,max_containers=18,timeout=140,retries=0)
+@app.function(image=gpu,gpu='L4',cpu=1,memory=8192,volumes=mounts,max_containers=2,timeout=600,retries=0)
 def extract(name,receipt):
     import io
 

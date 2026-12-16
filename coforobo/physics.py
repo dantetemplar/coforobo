@@ -9,6 +9,7 @@ import os
 from contextlib import nullcontext
 from copy import copy
 from importlib import import_module
+from typing import Literal, cast
 
 import mujoco as mj
 import numpy as np
@@ -32,7 +33,21 @@ def policy_device() -> str:
     return device_name() if backend() == 'mjlab' else 'cpu'
 
 
-def simulation(model: mj.MjModel, worlds: int, device: str | None = None):
+def simulation_pool(workers: int):
+    """One simulation owner per GPU. CPU reference jobs can use a process per worker."""
+    from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+    from multiprocessing import get_context
+    if workers < 1:
+        raise ValueError('Expected positive worker count')
+    if policy_device().startswith('cuda'):
+        # Never fork a CUDA context. Independent host-driven branches are
+        # serialized here; homogeneous batches use Worlds instead.
+        return ThreadPoolExecutor(max_workers=1,thread_name_prefix='mjlab')
+    return ProcessPoolExecutor(max_workers=workers,mp_context=get_context('spawn'))
+
+
+def simulation(model: mj.MjModel, worlds: int, device: str | None = None, *, deterministic: bool | None = None,
+               render_only: bool = False):
     """Use the compiled station's options, not mjlab's 2 ms pyramidal defaults."""
     if worlds < 1:
         raise ValueError('Expected at least one world')
@@ -42,7 +57,7 @@ def simulation(model: mj.MjModel, worlds: int, device: str | None = None):
         lab = import_module('mjlab.sim')
         mw = import_module('mujoco_warp')
     except ModuleNotFoundError as exc:
-        raise RuntimeError('Run make mjlab-install and use wbc/.venv/bin/python') from exc
+        raise RuntimeError('Run make mjlab-install and use .venv/bin/python') from exc
     if mj.__version__ != '4.1.0' or mw.__version__ != mj.__version__:
         raise RuntimeError('Use the locked MuJoCo and mujoco-warp 4.1.0 runtime')
     if device.startswith('cuda') and not torch.cuda.is_available():
@@ -50,16 +65,18 @@ def simulation(model: mj.MjModel, worlds: int, device: str | None = None):
     o = model.opt
     opts = lab.MujocoCfg(
         timestep=o.timestep, gravity=tuple(o.gravity), impratio=o.impratio,
-        integrator=mj.mjtIntegrator(o.integrator).name.split('_')[-1].lower(),
-        cone=mj.mjtCone(o.cone).name.split('_')[-1].lower(),
-        solver=mj.mjtSolver(o.solver).name.split('_')[-1].lower(),
-        jacobian=mj.mjtJacobian(o.jacobian).name.split('_')[-1].lower(),
+        integrator=cast(Literal['euler','implicitfast'], mj.mjtIntegrator(o.integrator).name.split('_')[-1].lower()),
+        cone=cast(Literal['pyramidal','elliptic'], mj.mjtCone(o.cone).name.split('_')[-1].lower()),
+        solver=cast(Literal['newton','cg','pgs'], mj.mjtSolver(o.solver).name.split('_')[-1].lower()),
+        jacobian=cast(Literal['auto','dense','sparse'], mj.mjtJacobian(o.jacobian).name.split('_')[-1].lower()),
         iterations=o.iterations, tolerance=o.tolerance, ls_iterations=o.ls_iterations,
         ls_tolerance=o.ls_tolerance, ccd_iterations=o.ccd_iterations)
     if opts.integrator not in ('euler','implicitfast'):
         raise ValueError(f'Unsupported mjlab split integrator: {opts.integrator}')
     cfg_type = lab.SimulationCfg
-    if os.environ.get('COFOROBO_WARP_DETERMINISTIC') == '1':
+    if deterministic is None:
+        deterministic = os.environ.get('COFOROBO_WARP_DETERMINISTIC') == '1'
+    if deterministic:
         class DeterministicCfg(lab.SimulationCfg):
             def apply_wp_opt(self, wp_opt):
                 super().apply_wp_opt(wp_opt)
@@ -68,8 +85,20 @@ def simulation(model: mj.MjModel, worlds: int, device: str | None = None):
                 # Must be set before mjlab captures the step and reset graphs.
                 wp_opt.deterministic = True
         cfg_type = DeterministicCfg
+    sim_type = lab.Simulation
+    if render_only:
+        class RenderSimulation(lab.Simulation):
+            # Rendering only calls kinematics/camlight. Do not spend minutes
+            # compiling the collision solver. Initial model upload still needs
+            # capacity for contacts already present in the reset pose.
+            def _should_use_cuda_graph(self):
+                return False
+
+            def step(self):
+                raise RuntimeError('Cannot integrate a render-only model')
+        sim_type = RenderSimulation
     cfg = cfg_type(mujoco=opts, nconmax=256, njmax=1024)
-    return lab.Simulation(num_envs=worlds, cfg=cfg, model=copy(model), device=device)
+    return sim_type(num_envs=worlds, cfg=cfg, model=copy(model), device=device)
 
 
 def check_capacity(data) -> None:
@@ -239,7 +268,9 @@ class _PinnedExport:
 
 class SplitStep:
     """One host-controlled world. The controller runs between Warp step1 and step2."""
-    def __init__(self, name: str | None = None):
+    def __init__(self, name: str | None = None, *, deterministic: bool | None = None):
+        self.deterministic = (os.environ.get('COFOROBO_WARP_DETERMINISTIC')=='1'
+                              if deterministic is None else deterministic)
         self.name = name if name is not None else backend()
         if self.name not in ('native', 'mjlab'):
             raise ValueError(self.name)
@@ -255,11 +286,11 @@ class SplitStep:
         return dict(engine='mjlab',device=str(self.sim.wp_device) if self.sim else device_name(),
                     mujoco=mj.__version__,mjlab=version('mjlab'),warp=version('warp-lang'),
                     mujoco_warp=version('mujoco-warp'),
-                    deterministic=os.environ.get('COFOROBO_WARP_DETERMINISTIC')=='1')
+                    deterministic=self.deterministic)
 
     def __deepcopy__(self, memo):
         # Teacher branches copy host state, never CUDA graphs or their pointers.
-        return SplitStep(self.name)
+        return SplitStep(self.name,deterministic=self.deterministic)
 
     def _prepare(self, m):
         # Warp prefilters collision pairs on upload. Rebuild on coffee pressure
@@ -267,7 +298,7 @@ class SplitStep:
         if (self.sim is None or self._model is not m or
                 not np.array_equal(m.geom_contype, self._types) or
                 not np.array_equal(m.geom_conaffinity, self._affinity)):
-            self.sim = simulation(m, 1)
+            self.sim = simulation(m, 1,deterministic=self.deterministic)
             self.wp = import_module('warp')
             self.mw = import_module('mujoco_warp')
             self._skin = None

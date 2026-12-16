@@ -33,7 +33,7 @@ class PhysicsSelection(unittest.TestCase):
         self.assertEqual(SplitStep('native').provenance()['engine'],'native')
 
 
-@unittest.skipUnless(os.environ.get('COFOROBO_SIM')=='mjlab','requires the mjlab station runtime')
+@unittest.skipUnless(backend()=='mjlab','explicit native reference run')
 class MjlabStation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

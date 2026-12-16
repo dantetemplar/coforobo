@@ -8,7 +8,7 @@ from pathlib import Path
 
 import modal
 
-from experiments.probes.modal_apps.expert import REFS, image, setup
+from experiments.probes.modal_apps.expert import REFS, image, kernels, setup
 
 app = modal.App('coforobo-expert-recovery')
 WEIGHTS = Path('out/expert/fit01/checkpoint_0024.pt')
@@ -38,7 +38,8 @@ def inputs():
     return {p.name: digest(p) for p in (WEIGHTS, *(ROOT/(n+'.npz') for n in REFS))}
 
 
-@app.function(image=IMAGE, cpu=1, memory=5120, timeout=250, retries=0, max_containers=3)
+@app.function(image=IMAGE, gpu='L4', cpu=1, memory=8192, timeout=900, retries=0, max_containers=2,
+              volumes={'/warp-cache':kernels})
 def capture(scene: str, hashes: dict) -> bytes:
     import io
 
@@ -68,7 +69,8 @@ def capture(scene: str, hashes: dict) -> bytes:
     return out.getvalue()
 
 
-@app.function(image=RUN_IMAGE, cpu=1, memory=6144, timeout=600, retries=0, max_containers=24)
+@app.function(image=RUN_IMAGE, gpu='L4', cpu=1, memory=8192, timeout=900, retries=0, max_containers=2,
+              volumes={'/warp-cache':kernels})
 def recover(case: tuple, manifest: dict) -> dict:
     setup()
     from experiments.eval.expert_recovery import trial

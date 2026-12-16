@@ -66,7 +66,8 @@ class TensorSensor:
 
     @torch.inference_mode()
     def pair(self, radiance, analog, rng):
-        images = torch.from_numpy(np.stack(radiance)).to(self.device)
+        images = radiance if isinstance(radiance,torch.Tensor) else torch.from_numpy(np.stack(radiance))
+        images = images.to(self.device)
         generator = torch.Generator(device=self.device).manual_seed(int(rng.integers(2**63)))
         dn = self.expose(self.mosaic(images), analog, generator)
         return self.rectify(self.demosaic(dn)).cpu().numpy()

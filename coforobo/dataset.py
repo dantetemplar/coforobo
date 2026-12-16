@@ -89,19 +89,19 @@ def write_cache(folder: Path, dest: Path, domain: Domain, source: str, audit_dig
             frames.append(jpeg)
     finally:
         eyes.close()
-    offset = np.r_[0, np.cumsum([len(x) for x in frames])]
-    path = dest/'data.npz'
-    with path.open('xb') as f:
-        np.savez_compressed(f, **values, desired=desired, jpeg=np.concatenate(frames), offset=offset,
-                            lag=domain.lag_ms, rgb_lag=domain.rgb_lag_ms)
-    data = Episode(path)
+    from coforobo.lerobot21 import Writer, checksum
+    writer = Writer(dest)
+    writer.add(values,desired,frames,domain.lag_ms,domain.rgb_lag_ms,[m.actuator(i).name for i in range(m.nu)],
+               source=dict(seed=domain.seed,audit=audit_digest))
+    writer.finish()
+    data = Episode(dest)
     for i in range(len(data)):
         x, y, mask = data.sample(i)
         if not mask[0] or not np.isfinite(y).all() or x['sensors'].shape != (10, 221):
             raise ValueError('Broken action alignment')
     report = dict(source=source, seed=domain.seed, stress=bool(domain.pulse), samples=len(poses),
-                  codec='JPEG Q96 4:4:4',
-                  stereo=len(frames), decisions=len(data), sha256=digest(path), audit=audit_digest,
+                  codec='LeRobot v2.1 / lossless PNG from JPEG Q96 4:4:4',
+                  stereo=len(frames), decisions=len(data), sha256=checksum(dest), audit=audit_digest,
                   sensor_order=JOINTS, actuator_order=[m.actuator(i).name for i in range(m.nu)])
     save(dest/'ready.json', report)
     return dest
@@ -109,7 +109,19 @@ def write_cache(folder: Path, dest: Path, domain: Domain, source: str, audit_dig
 
 class Episode:
     """Only RGB, proprioception and strictly earlier issued motor targets enter x."""
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, episode: int=0) -> None:
+        from coforobo.lerobot21 import Recording
+        self.recording = None
+        if Path(path).is_dir() and (Path(path)/'meta/info.json').exists():
+            record = self.recording = Recording(path,episode)
+            if record.rgbd:
+                raise ValueError('Expected stereo, not RGB-D')
+            self.desired,self.channels = record.desired,record.channels
+            self.lag,self.rgb_lag,self.decisions = record.lag,record.rgb_lag,record.decisions
+            return
+        if episode:
+            raise IndexError(episode)
+        path = Path(path)/'data.npz' if Path(path).is_dir() else path
         with np.load(path, allow_pickle=False) as data:
             self.desired = data['desired']
             self.channels = np.concatenate([data[k].reshape(len(self.desired), -1) for k in CHANNELS], axis=1)
@@ -129,8 +141,12 @@ class Episode:
             raise IndexError(i)
         t = self.decisions[i]
         history = np.maximum(0, t-np.arange(9, -1, -1)*10-self.lag)
-        a, b = self.offset[i:i+2]
-        x = dict(rgb=unpack(self.buf[a:b]), sensors=self.channels[history], previous=self.desired[t-1].copy())
+        if self.recording is not None:
+            rgb = self.recording.stereo(i)
+        else:
+            a, b = self.offset[i:i+2]
+            rgb = unpack(self.buf[a:b])
+        x = dict(rgb=rgb, sensors=self.channels[history], previous=self.desired[t-1].copy())
         ahead = t+np.arange(30)*20
         valid = ahead < len(self.desired)
         y = self.desired[np.minimum(ahead, len(self.desired)-1)]

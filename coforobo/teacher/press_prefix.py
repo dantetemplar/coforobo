@@ -55,6 +55,8 @@ class PressTeacher(Teacher):
         if b.grains is not None and len(b.grains.weight):
             raise ValueError('Wait for the dose to settle before checkpointing')
         previous = b.last if b.grains is None else b.grains.last
+        if previous is None:
+            raise ValueError('Missing material history at press checkpoint')
         particles = {} if b.grains is None else dict(
             rotation=b.grains.rotation, omega=b.grains.omega, tray=b.grains.tray,
             rng=json.dumps(b.grains.rng.bit_generator.state), settled=np.asarray(b.grains.settled),

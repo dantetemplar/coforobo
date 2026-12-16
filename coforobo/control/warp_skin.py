@@ -1,6 +1,13 @@
 """Device projection of elliptic MJWarp 4.1 contacts onto the Dex3 patches."""
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
-import warp as wp  # ty: ignore[import-not-found]
+
+# Warp's kernel DSL overloads array indexing and tid() at compile time.
+if TYPE_CHECKING:
+    wp: Any = None
+else:
+    import warp as wp
 
 from coforobo.control.dex3 import MAX_N, THRESHOLD_N
 

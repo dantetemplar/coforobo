@@ -14,7 +14,7 @@ import argparse
 import json
 import os
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import as_completed
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -28,6 +28,7 @@ from coforobo.audit.bare_score import evaluate as score
 from coforobo.control.arms import Arms
 from coforobo.env.bare import VERSION, BareCell, BareStation
 from coforobo.env.press_cell import Station
+from coforobo.physics import simulation_pool
 from coforobo.policy.pickup_bc import park
 from coforobo.scene.tool_geometry import load as load_profiles
 from coforobo.teacher.bare_finish_teacher import Continuation
@@ -231,7 +232,7 @@ def generate_one(dest: Path, params: dict[str, Any]) -> dict[str, Any]:
             tool=VERSION,
             seed=seed,
             domain=clean(asdict(cfg)),
-            mujoco=mj.__version__,
+            mujoco=mj.__version__, physics=cell.physics.provenance(),
             drives="unitree_rl_lab/teacher_ff",
             privileged="oracle-pose-1",
             failure=finish_failure,
@@ -331,7 +332,7 @@ def main() -> None:
         name = f"ep{i:04d}_s{int(params['seed'])}"
         tasks.append((str(args.out / name), params))
     log_path = args.out / "run_log.jsonl"
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+    with simulation_pool(args.workers) as pool:
         futures = {pool.submit(_worker, task): task for task in tasks}
         for future in as_completed(futures):
             try:

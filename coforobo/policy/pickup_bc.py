@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 
@@ -15,6 +14,7 @@ from scipy.stats import qmc
 
 from coforobo.config import CENTER, RANGE
 from coforobo.paths import OUT
+from coforobo.physics import simulation_pool
 from coforobo.scene.grind import CycleError
 from coforobo.scene.motion import smooth_path
 from coforobo.scene.pickup import SCENE, PickupCycle
@@ -97,7 +97,7 @@ class PickupPolicy:
 def train(count: int, workers: int) -> None:
     cases = poses(count, 42)
     accepted, targets = [], []
-    with ProcessPoolExecutor(max_workers=workers) as pool:
+    with simulation_pool(workers) as pool:
         for pose, (target, error) in zip(cases, pool.map(demonstrate, cases), strict=True):
             if error:
                 print("Rejected", pose.round(4), error, flush=True)

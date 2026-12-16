@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from coforobo.lerobot21 import checksum
 from coforobo.perception.stereopatch import Grid
 from coforobo.util import digest
 from experiments.probes.bare_student import StudentEpisode
@@ -113,10 +114,11 @@ def cache(source: Path, folder: Path, info: dict):
     dest = folder/(source.name+'.pt')
     if dest.exists():
         return torch.load(dest,map_location='cpu',weights_only=True)['report']
-    if digest(source/'data.npz') != info['data_sha256']:
+    actual = checksum(source) if (source/'meta/info.json').exists() else digest(source/'data.npz')
+    if actual != info['data_sha256']:
         raise ValueError('Student archive checksum mismatch')
     ep = StudentEpisode(source)
-    if not np.array_equal(ep.frame_tick, np.arange(0,len(ep.desired),100)) or ep.channels.shape[1] != 221:
+    if not np.array_equal(ep.decisions,np.arange(ep.rgb_lag,len(ep.desired),100)) or ep.channels.shape[1]!=221:
         raise ValueError('Sensor or frame schema changed')
     t = ep.decisions
     history = np.maximum(0,t[:,None]-ep.lag-10*np.arange(9,-1,-1))

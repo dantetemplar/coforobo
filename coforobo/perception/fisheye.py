@@ -159,12 +159,30 @@ class Eyes:
         self.quats = np.array(quats)
         vis = model.vis.global_
         vis.offwidth, vis.offheight = max(vis.offwidth, self.optics.width), max(vis.offheight, self.optics.height)
-        self.view = SurfaceView(mj.Renderer(model, height=self.optics.height, width=self.optics.width))
+        from coforobo.rendering import render_backend
+        self.warp = None
+        self.view = None
+        if render_backend()=='warp':
+            from types import SimpleNamespace
+
+            from coforobo.perception.warp_stereo import WarpStereo
+            g = SimpleNamespace(rh=self.optics.height,rw=self.optics.width,fovy=self.optics.fovy)
+            self.warp = WarpStereo(model,self.ids,self.quats,g)
+        else:
+            self.view = SurfaceView(mj.Renderer(model, height=self.optics.height, width=self.optics.width))
 
     def windows(self, qpos: np.ndarray, height: np.ndarray, dose: float, tick: int,
                 lamp: np.ndarray | None = None) -> np.ndarray:
         """Noise-free radiance in both read-out windows, left first."""
         m, o = self.model, self.optics
+        if self.warp is not None:
+            raw = self.warp.capture(qpos,height,dose,tick,None,lamp=lamp).cpu().numpy()
+            self.data.qpos[:] = qpos
+            mj.mj_kinematics(m,self.data)
+            mj.mj_camlight(m,self.data)
+            return np.stack([cv2.remap(image,o.mapx,o.mapy,cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT)
+                             for image in raw])
+        assert self.view is not None
         self.view.set(m, height, dose, tick)
         if lamp is not None:  # offline indicator counterfactuals only
             m.geom('run_lamp').rgba[:] = lamp
@@ -188,7 +206,10 @@ class Eyes:
         return np.stack([expose(w, analog, rng) for w in self.windows(qpos, height, dose, tick, lamp)])
 
     def close(self) -> None:
-        self.view.close()
+        if self.view is not None:
+            self.view.close()
+        if self.warp is not None:
+            self.warp.close()
 
 
 def full_frame(model: mj.MjModel, data: mj.MjData, eye: str, scale: float = .5,

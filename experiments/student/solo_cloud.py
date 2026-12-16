@@ -1,4 +1,4 @@
-"""Bounded CPU batches. No model volume, episode bank or teacher checkpoint."""
+"""Bounded GPU batches. No model volume, episode bank or teacher checkpoint."""
 from __future__ import annotations
 
 import hashlib
@@ -8,11 +8,11 @@ from pathlib import Path
 
 import modal
 
-from experiments.probes.modal_apps.bare_student import base_image
+from experiments.probes.modal_apps.warp_runtime import kernels, runtime
 
 app = modal.App('coforobo-solo-ppo')
 ROOT = Path('out/expert/solo04')
-image = (base_image.pip_install('pyarrow==19.0.1')
+image = (runtime
          .add_local_dir('coforobo','/app/coforobo',ignore=['**/__pycache__/**'])
          .add_local_dir('experiments','/app/experiments',ignore=['**/__pycache__/**'])
          .add_local_dir('h2/src','/app/h2/src',ignore=['**/__pycache__/**'])
@@ -21,7 +21,8 @@ image = (base_image.pip_install('pyarrow==19.0.1')
          .add_local_file('out/wbc_pickup_h2.xml','/app/out/wbc_pickup_h2.xml'))
 
 
-@app.function(image=image,cpu=1,memory=5500,max_containers=16,timeout=600,retries=0)
+@app.function(image=image,gpu='L4',cpu=1,memory=8192,max_containers=2,timeout=900,retries=0,
+              volumes={'/warp-cache':kernels})
 def trial(seed, sample, blind, model):
     import os
     import tempfile

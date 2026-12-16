@@ -10,6 +10,7 @@ import mujoco as mj
 import numpy as np
 
 from coforobo.env.powder import BORE, LIP, XY, Batch, Powder
+from coforobo.physics import backend
 
 if TYPE_CHECKING:
     from coforobo.env.granules import Granules
@@ -50,6 +51,7 @@ class Bed(Powder):
 
     def __init__(self, batch: Batch, *, peaks: bool = True) -> None:
         super().__init__(batch)
+        self.engine = backend()
         self.peaks = peaks
         self.h = np.zeros(len(POINTS))  # loose-equivalent column thickness; unchanged by plastic strain
         self.capacity = (batch.loose-FLOOR)*len(POINTS)
@@ -123,15 +125,22 @@ class Bed(Powder):
               angular: np.ndarray | None = None, passes: int = 4) -> np.ndarray:
         """Conservative flux between columns. Return the loose volume leaving each rim cell."""
         normal = max(2., -apparent[2])
+        slope = (.34-.30*np.clip((agitation-.25)/1.8, 0., 1.) if angular is None else
+                 .46-.42*np.clip((agitation-.28)/.8, 0., 1.))
+        if self.engine == 'mjlab':
+            from coforobo.env.warp_material import workspace
+            spill,flow = workspace().relax(self.h[None],apparent[None],slope,self.lip,
+                                           None if angular is None else angular[None],passes)
+            self.flow += float(flow[0]/self.capacity)
+            if angular is None:
+                self.lost += float(spill.sum()/self.capacity)
+            return spill[0]
         drive = POINTS @ (apparent[:2]/normal)
-        mobility = np.clip((agitation-.25)/1.8, 0., 1.)
-        slope = .34-.30*mobility
         extra: float | np.ndarray = 0.
         if angular is not None:
             # Euler acceleration is non-conservative: evaluate it on edges,
             # not as a scalar potential at cell centres.
             extra = np.sum((angular[A]+angular[B])*(POINTS[B]-POINTS[A]), axis=1)/(2*normal)
-            slope = .46-.42*np.clip((agitation-.28)/.8, 0., 1.)
         escaped = np.zeros(RIM.sum())
         for _ in range(passes):
             phi = self.h-drive
@@ -177,7 +186,7 @@ class Bed(Powder):
             self.vel = velocity
             if dose:
                 gravity = rotation.T @ ([0., 0., -9.81]-acc)
-                self.transport(dose, (rotation.T @ (chute-xyz))[:2], gravity, np.linalg.norm(acc[:2]))
+                self.transport(dose, (rotation.T @ (chute-xyz))[:2], gravity, float(np.linalg.norm(acc[:2])))
         self.last = xyz.copy()
 
     def advance(self, forces: np.ndarray) -> np.ndarray:

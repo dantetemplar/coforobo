@@ -89,7 +89,11 @@ class TestCell(unittest.TestCase):
         d = mj.MjData(m)
         d.qpos[7:52] = self.init[7:52]
         d.ctrl[:] = d.qpos[7:52]
-        mj.mj_step(m, d, nstep=120)
+        from coforobo.physics import SplitStep
+        physics = SplitStep()
+        for _ in range(120):
+            physics.begin(m,d)
+            physics.finish(m,d)
         self.assertFalse(d.warning.number.any())
         for body, mass in [('basket', .380), ('tamper', .294)]:
             self.assertAlmostEqual(m.body(body).mass.item(), mass)

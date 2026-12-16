@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import mujoco as mj
 import numpy as np
-from coforobo_h2.stereo import COLS, ROWS, StereoPair, capture
+from coforobo_h2.stereo import COLS, EYES, ROWS, StereoPair, capture
 
 from coforobo.env.bed import DX, FLOOR, POINTS
 from coforobo.env.granules import PITCH
@@ -116,10 +116,9 @@ def pile_boxes(packets: np.ndarray, capacity: int) -> tuple[np.ndarray, np.ndarr
     return pos, size, shades
 
 
-class SurfaceView:
-    def __init__(self, renderer: mj.Renderer) -> None:
-        self.renderer = renderer
-        self.scene = renderer.scene
+class CoffeeSurface:
+    """One geometry source for both Warp BVH and reference mjvScene rendering."""
+    def __init__(self) -> None:
         self.fill = 0.
         self.shallow = False
         self.particles: np.ndarray | None = None
@@ -140,80 +139,72 @@ class SurfaceView:
         # The column field itself covers the floor. Avoid a second, flat visible disk.
         model.geom('grounds').rgba[3] = 0.
 
-    def update_scene(self, data: mj.MjData, *, camera: str | mj.MjvCamera) -> None:
-        self.renderer.update_scene(data, camera=camera)
+    def shapes(self, data, capacity):
+        """Yield batches of (type, position, half-size, orientation, rgba)."""
         if self.fill <= 0:
             return
-        scene = self.scene
         basket = data.body('basket')
-        r = basket.xmat.reshape(3, 3)
+        r = basket.xmat.reshape(3,3)
+        layers = []
         if self.shallow:
-            # Never widen a column that still reaches the narrow screen.
-            # Only the portion above the shoulder can use the full bore.
             if self.height.min() > _SHOULDER_Z:
-                if scene.ngeom >= scene.maxgeom:
+                pos = basket.xpos+r[:,2]*((_SHOULDER_Z+FLOOR)/2)
+                size = np.array([_BOTTOM_RADIUS,(_SHOULDER_Z-FLOOR)/2,0.])
+                capacity -= 1
+                if capacity < 0:
                     raise ValueError('Insufficient render capacity')
-                substrate = scene.geoms[scene.ngeom]
-                mj.mjv_initGeom(substrate, mj.mjtGeom.mjGEOM_CYLINDER,
-                                np.array([_BOTTOM_RADIUS, (_SHOULDER_Z-FLOOR)/2, 0.]),
-                                basket.xpos+r[:, 2]*((_SHOULDER_Z+FLOOR)/2), basket.xmat, self.colors[0])
-                scene.ngeom += 1
+                yield mj.mjtGeom.mjGEOM_CYLINDER,pos[None],size[None],r,self.colors[:1]
             else:
-                self._columns(basket.xpos, r, FLOOR, np.minimum(self.height, _SHOULDER_Z), _BOTTOM_RADIUS)
+                layers.append((FLOOR,np.minimum(self.height,_SHOULDER_Z),_BOTTOM_RADIUS))
             if self.height.max() > _SHOULDER_Z:
-                self._columns(basket.xpos, r, _SHOULDER_Z, self.height, _UPPER_RADIUS)
+                layers.append((_SHOULDER_Z,self.height,_UPPER_RADIUS))
         else:
-            self._columns(basket.xpos, r, FLOOR, self.height, .954*_GRID_RADIUS)
+            layers.append((FLOOR,self.height,.954*_GRID_RADIUS))
+        for floor,top,radius in layers:
+            half = np.maximum(0.,top-floor)*.5
+            mask = half>0
+            capacity -= int(mask.sum())
+            if capacity < 0:
+                raise ValueError('Insufficient render capacity')
+            scale = radius/_GRID_RADIUS
+            pos = basket.xpos+np.column_stack((POINTS*scale,floor+half)) @ r.T
+            sizes = np.full((len(half),3),_BOX_HALF*scale)
+            sizes[:,2] = half
+            yield mj.mjtGeom.mjGEOM_BOX,pos[mask],sizes[mask],r,self.colors[mask]
         if self.particles is not None:
             packets = self.particles
         elif self.fill < 1:
-            # Legacy recordings predate the free-flight solver.
-            xyz = falling_grounds(data, self.height, self.tick)
-            packets = np.column_stack((xyz, np.full(len(xyz), .0012)))
+            xyz = falling_grounds(data,self.height,self.tick)
+            packets = np.column_stack((xyz,np.full(len(xyz),.0012)))
         else:
             return
         if not len(packets):
             return
-        air, settled = split_packets(packets)
+        air,settled = split_packets(packets)
         if len(settled):
-            capacity = scene.maxgeom-scene.ngeom-len(air)
-            self._boxes(*pile_boxes(settled, capacity))
+            pos,sizes,shades = pile_boxes(settled,capacity-len(air))
+            capacity -= len(pos)
+            yield mj.mjtGeom.mjGEOM_BOX,pos,sizes,np.eye(3),self.colors[shades % len(self.colors)]
         if len(air):
-            positions, half_sizes, shades = ground_flecks(air, scene.maxgeom-scene.ngeom)
-            self._boxes(positions, np.repeat(half_sizes[:, None], 3, axis=1), shades)
+            pos,half,shades = ground_flecks(air,capacity)
+            yield mj.mjtGeom.mjGEOM_BOX,pos,np.repeat(half[:,None],3,1),np.eye(3),self.colors[shades % len(self.colors)]
 
-    def _columns(self, origin: np.ndarray, rotation: np.ndarray, floor: float, top: np.ndarray,
-                 radius: float) -> None:
-        scene = self.scene
-        half = np.maximum(0., top-floor)*.5
-        if scene.ngeom+np.count_nonzero(half) > scene.maxgeom:
-            raise ValueError('Insufficient render capacity')
-        scale = radius/_GRID_RADIUS
-        positions = origin+np.column_stack((POINTS*scale, floor+half)) @ rotation.T
-        size = np.array([_BOX_HALF*scale, _BOX_HALF*scale, 0.])
-        geoms, n = scene.geoms, scene.ngeom
-        mat = rotation.ravel()
-        for p, h, rgba in zip(positions, half, self.colors, strict=True):
-            if h > 0:
-                size[2] = h
-                g = geoms[n]
-                mj.mjv_initGeom(g, mj.mjtGeom.mjGEOM_BOX, size, p, mat, rgba)
-                g.specular, g.castshadow = .04, 0
-                n += 1
-        scene.ngeom = n
 
-    def _boxes(self, positions: np.ndarray, sizes: np.ndarray, shades: np.ndarray) -> None:
+class SurfaceView(CoffeeSurface):
+    def __init__(self, renderer: mj.Renderer) -> None:
+        super().__init__()
+        self.renderer = renderer
+        self.scene = renderer.scene
+
+    def update_scene(self, data: mj.MjData, *, camera: str | mj.MjvCamera) -> None:
+        self.renderer.update_scene(data,camera=camera)
         scene = self.scene
-        identity = np.eye(3).ravel()
-        geoms = scene.geoms
-        n = scene.ngeom
-        colors = self.colors[shades % len(self.colors)]
-        for p, box, rgba in zip(positions, sizes, colors, strict=True):
-            g = geoms[n]
-            mj.mjv_initGeom(g, mj.mjtGeom.mjGEOM_BOX, box, p, identity, rgba)
-            g.specular, g.castshadow = .04, 0
-            n += 1
-        scene.ngeom = n
+        for kind,positions,sizes,rotation,colors in self.shapes(data,scene.maxgeom-scene.ngeom):
+            for p,size,rgba in zip(positions,sizes,colors,strict=True):
+                g = scene.geoms[scene.ngeom]
+                mj.mjv_initGeom(g,kind,size,p,rotation.ravel(),rgba)
+                g.specular,g.castshadow = .04,0
+                scene.ngeom += 1
 
     def render(self) -> np.ndarray:
         return self.renderer.render()
@@ -222,19 +213,46 @@ class SurfaceView:
         self.renderer.close()
 
 
+def render_backend():
+    import os
+
+    from coforobo.physics import backend
+    name = os.environ.get('COFOROBO_RENDER','warp' if backend()=='mjlab' else 'egl')
+    if name not in ('warp','egl'):
+        raise ValueError('Expected COFOROBO_RENDER=warp|egl')
+    return name
+
+
+def head_renderer(model):
+    if render_backend()=='egl':
+        return SurfaceView(mj.Renderer(model,height=ROWS,width=COLS))
+    from types import SimpleNamespace
+
+    from coforobo.perception.warp_stereo import WarpStereo
+    ids = [model.camera(name).id for name in EYES]
+    geometry = SimpleNamespace(rh=ROWS,rw=COLS,fovy=model.cam_fovy[ids])
+    return WarpStereo(model,ids,model.cam_quat[ids],geometry)
+
+
 class Eyes:
     """Scratch MjData, never a forward pass on the live solver."""
     def __init__(self, model: mj.MjModel) -> None:
         self.model = model
         self.data = mj.MjData(model)
-        self.view = SurfaceView(mj.Renderer(model, height=ROWS, width=COLS))
+        self.view = head_renderer(model)
 
     def frame(self, qpos: np.ndarray, height: np.ndarray, dose: float, tick: int,
               particles: np.ndarray | None = None) -> StereoPair:
         self.view.set(self.model, height, dose, tick, particles)
         self.data.qpos[:] = qpos
         mj.mj_forward(self.model, self.data)
-        return capture(self.view, self.data)
+        if isinstance(self.view,SurfaceView):
+            return capture(self.view,self.data)
+        rgb = self.view.capture(qpos,height,dose,tick,particles)
+        cameras = [self.data.camera(name) for name in EYES]
+        origins = np.stack([cam.xpos for cam in cameras])
+        rotations = np.stack([cam.xmat.reshape(3,3) for cam in cameras])*[1,-1,-1]
+        return StereoPair(rgb.cpu().numpy(),origins,rotations)
 
     def close(self) -> None:
         self.view.close()

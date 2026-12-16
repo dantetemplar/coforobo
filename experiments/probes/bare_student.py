@@ -185,8 +185,9 @@ def stereo_batches(model, geometry, frame, count: int, workers: int, batch_size:
 def export_episode(episode: Path, dest: Path,
                    las2_run: Callable[[np.ndarray, np.ndarray], np.ndarray],
                    *, frame_limit: int | None = None, shared: bool = False,
-                   progress: bool = True, render_workers: int = 1, batch_size: int = 1) -> dict[str, Any]:
-    """Export one successful bare episode to dest/data.npz + dest/info.json."""
+                   progress: bool = True, render_workers: int = 1, batch_size: int = 1,
+                   depth_source: str = 'las2-h') -> dict[str, Any]:
+    """Export an RGB-D LeRobot v2.1 dataset and source receipt."""
     episode, dest = Path(episode), Path(dest)
     if dest.exists():
         raise FileExistsError(dest)
@@ -207,7 +208,6 @@ def export_episode(episode: Path, dest: Path,
         raise ValueError('No frames to export')
     g = s.Geometry()
     rgb_chunks: list[bytes] = []
-    rgb_offsets = [0]
     depths: list[np.ndarray] = []
     frame_ticks: list[int] = []
     started = time.time()
@@ -228,7 +228,6 @@ def export_episode(episode: Path, dest: Path,
         depth_mm[ok] = np.clip(np.rint(depth[ok] * 1000.), 1, 65535).astype(np.uint16)
         encoded = _encode_rgb(left_crop)
         rgb_chunks.append(encoded)
-        rgb_offsets.append(rgb_offsets[-1] + len(encoded))
         depths.append(depth_mm)
         frame_ticks.append(int(t))
         if progress and (j == 0 or (j + 1) % 50 == 0 or j + 1 == len(ticks)):
@@ -255,22 +254,19 @@ def export_episode(episode: Path, dest: Path,
                     consume(j, ticks[j], left[k], None, dense[k], valid[k])
 
     dest.mkdir(parents=True, exist_ok=False)
-    rgb_jpeg = np.frombuffer(b''.join(rgb_chunks), dtype=np.uint8)
-    depth_mm = np.stack(depths, axis=0)
-    data_path = dest / 'data.npz'
-    with data_path.open('xb') as f:
-        np.savez_compressed(
-            f, **{k: v.astype(np.float32) for k, v in values.items()},
-            desired=desired.astype(np.float32),
-            rgb_jpeg=rgb_jpeg,
-            rgb_offset=np.asarray(rgb_offsets, dtype=np.int64),
-            depth_mm=depth_mm,
-            frame_tick=np.asarray(frame_ticks, dtype=np.int32),
-            lag=np.int64(meta['lag']), rgb_lag=np.int64(meta['rgb_lag']),
-            dt=np.float32(0.001))
+    from coforobo.lerobot21 import Writer, checksum
+    writer = Writer(dest)
+    actuators = [model.actuator(i).name for i in range(model.nu)]
+    writer.add(values,desired,rgb_chunks,meta['lag'],meta['rgb_lag'],actuators,depth=np.stack(depths),
+               source=dict(episode=episode.name,seed=meta['seed'],result_sha256=_digest(episode/'result.json')))
+    writer.finish()
     geometry = _clean(g.describe())
+    from coforobo.perception.stereo_rgbd import sensor_backend
+    from coforobo.rendering import render_backend
     info_out = dict(
-        schema=SCHEMA,
+        schema=SCHEMA,format='lerobot-v2.1',actuator_order=actuators,renderer=render_backend(),sensor=sensor_backend(),
+        depth_source=depth_source,decisions=writer.frames,
+        source_physics=info.get('physics',{'engine':'native'}),
         episode=episode.name,
         seed=int(meta['seed']),
         samples=int(len(desired)),
@@ -300,7 +296,7 @@ def export_episode(episode: Path, dest: Path,
             samples=int(info.get('samples', len(desired))),
             result_sha256=_digest(episode / 'result.json'),
         ),
-        data_sha256=_digest(data_path),
+        data_sha256=checksum(dest),
         created_at=time.strftime('%Y-%m-%dT%H:%M:%S'),
         seconds=round(time.time() - started, 2),
     )
@@ -309,10 +305,24 @@ def export_episode(episode: Path, dest: Path,
 
 
 class StudentEpisode:
-    """Causal sample accessor for bare-student-rgbd-1 data.npz files."""
+    """Causal sample accessor for LeRobot v2.1 or read-only legacy NPZ."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, episode: int=0) -> None:
+        from coforobo.lerobot21 import Recording
         path = Path(path)
+        self.recording = None
+        if (path/'meta/info.json').exists():
+            record = self.recording = Recording(path,episode)
+            if not record.rgbd:
+                raise ValueError('Expected RGB-D, not stereo')
+            self.path = path
+            self.desired,self.channels = record.desired,record.channels
+            self.decisions,self.lag,self.rgb_lag = record.decisions,record.lag,record.rgb_lag
+            self.frame_tick = self.decisions-self.rgb_lag
+            self.depth_mm = record.depth()
+            return
+        if episode:
+            raise IndexError(episode)
         if path.is_dir():
             path = path / 'data.npz'
         self.path = path
@@ -338,8 +348,11 @@ class StudentEpisode:
         return len(self.decisions)
 
     def frame(self, i: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        a, b = self.offset[i:i + 2]
-        rgb = decode_rgb(self.rgb_jpeg[a:b])
+        if self.recording is not None:
+            rgb = self.recording.rgb(i)
+        else:
+            a, b = self.offset[i:i + 2]
+            rgb = decode_rgb(self.rgb_jpeg[a:b])
         depth_m = self.depth_mm[i].astype(np.float32) / 1000.
         valid = self.depth_mm[i] > 0
         depth = np.where(valid, depth_m, np.nan).astype(np.float32)
@@ -376,7 +389,7 @@ def main() -> None:
         return s.sgbm(a, b, margin=0)[:, :]  # local debug only; final export uses LAS2-H
 
     print(json.dumps(export_episode(args.episode, args.dest, sgbm,
-                                    frame_limit=args.frame_limit), indent=2))
+                                    frame_limit=args.frame_limit,depth_source='sgbm-debug'), indent=2))
 
 
 if __name__ == '__main__':

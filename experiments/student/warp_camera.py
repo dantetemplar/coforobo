@@ -76,7 +76,7 @@ class WarpCamera:
         camid = configure(model,g)
         model.cam_sensorsize[camid] = (width, height)
         model.cam_intrinsic[camid] = intrinsics(g, width, height)
-        self.sim = simulation(model, batch)
+        self.sim = simulation(model, batch,render_only=True)
         self.m, self.d = self.sim.wp_model, self.sim.wp_data
         with wp.ScopedDevice(self.d.qpos.device):
             self.rc = mw.create_render_context(model, nworld=batch, cam_res=(width,height),
