@@ -124,7 +124,7 @@ def _normal_report(oracle,candidate) -> dict:
                  native_um=float(1e6*z[row,col]),warp_um=float(1e6*dz[row,col]),
                  native_points=int(n[row,col]),warp_points=int(dn[row,col]))
     return dict(shared=len(angle),worst=worst,median_deg=float(np.median(angle)),p95_deg=float(np.percentile(angle,95)),
-                max_deg=float(angle.max()),above_one_deg=int((angle>1.).sum()),
+                max_deg=float(angle.max()),opposed=int((angle>=90.).sum()),above_one_deg=int((angle>1.).sum()),
                 count_mismatches=int((n[shared]!=dn[shared]).sum()),
                 mean_abs_depth_um=float(1e6*np.abs(z[shared]-dz[shared]).mean()))
 
@@ -139,9 +139,21 @@ def audit(path, batch, *, normals=False, interface='grip'):
     m,_ = cfg.build()
     if list(names)!=[m.geom(i).name for i in range(m.ngeom)]:
         raise ValueError('Candidate geometry order differs from reference')
+    shifts = np.zeros(len(ticks),dtype=int)
+    if interface=='fork-sweep':
+        # Offline robustness test, not a physical trajectory. Move the entire
+        # basket along world Z, never its individual collision patches.
+        offsets = np.array([-120,-60,-30,-15,-8,-4,-2,-1,0,1,2,4,8,15,30,60,120])
+        start = windows.WINDOWS['switch']
+        ids = np.flatnonzero((ticks>=start)&(ticks<start+windows.LENGTH))
+        shifts = np.tile(offsets,len(ids))
+        ids = np.repeat(ids,len(offsets))
+        pos,quat,ticks = pos[ids],quat[ids],ticks[ids]
+        basket = m.geom_bodyid==m.body('basket').id
+        pos[:,basket,2] += shifts[:,None]*1e-6
     if interface!='grip':
         targets = {'button':[('finger_pad','cap')], 'fork':[('basket_base','fork'),('basket_base','fork_b')]}
-        pairs = np.array([(m.geom(a).id,m.geom(b).id) for a,b in targets[interface]])
+        pairs = np.array([(m.geom(a).id,m.geom(b).id) for a,b in targets[interface.removesuffix('-sweep')]])
         reference = np.array([[mj.mj_geomDistance(m,d,a,b,.01,None) for a,b in pairs]
                               for d in _poses(m,pos,quat)])
     if np.any(m.geom_margin[pairs]) or np.any(m.geom_gap[pairs]):
@@ -166,15 +178,26 @@ def audit(path, batch, *, normals=False, interface='grip'):
     found = manifold[0]<0
     def examples(mask):
         labels = ('finger','handle') if interface=='grip' else ('geom1','geom2')
-        return [dict(tick=int(ticks[i]),**{k:str(names[g]) for k,g in zip(labels,pairs[j],strict=True)},
+        return [dict(tick=int(ticks[i]),offset_um=int(shifts[i]),**{k:str(names[g]) for k,g in zip(labels,pairs[j],strict=True)},
                      distance_um=float(reference[i,j]*1e6)) for i,j in zip(*np.nonzero(mask),strict=True)]
     report: dict = dict(frames=len(ticks),pairs=len(pairs),penetrating=int((reference<0).sum()),
                         reported=int(found.sum()),missed=examples((reference<0)&~found),
                         false_contacts=examples((reference>0)&found))
     if normals:
-        angles = _normal_report(_native_manifold(m,lookup,pos,quat,reference),manifold)
+        native = _native_manifold(m,lookup,pos,quat,reference)
+        angles = _normal_report(native,manifold)
+        if interface in ('fork','fork-sweep'):
+            # In these seated poses the basket rests above the two rails. A
+            # disagreement alone doesn't say which direction is unphysical.
+            sign = np.where(pairs[:,0]>pairs[:,1],1.,-1.)
+            for label,(depth,_,directions) in [('native',native),('warp',manifold)]:
+                downward = (depth<0)&(directions[:,:,2]*sign<0)
+                angles[label+'_downward'] = int(downward.sum())
+                angles[label+'_downward_max_um'] = float(-1e6*depth[downward].min(initial=0.))
         worst = angles['worst']
-        worst['tick'] = int(ticks[worst.pop('row')])
+        row = worst.pop('row')
+        worst['tick'] = int(ticks[row])
+        worst['offset_um'] = int(shifts[row])
         worst['geoms'] = [str(names[g]) for g in sorted(pairs[worst.pop('col')])]
         report['normals'] = angles
     return report
@@ -189,7 +212,7 @@ def main():
     mode.add_argument('--check',type=Path)
     parser.add_argument('--caps',action='store_true')
     parser.add_argument('--normals',action='store_true',help='Compare deepest contact normals vs native 4.1')
-    parser.add_argument('--interface',choices=('grip','button','fork'),default='grip')
+    parser.add_argument('--interface',choices=('grip','button','fork','fork-sweep'),default='grip')
     parser.add_argument('--strict',action='store_true',help='Fail on missing/spurious pairs or opposing normals')
     args = parser.parse_args()
     if args.record:

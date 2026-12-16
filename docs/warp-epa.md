@@ -2,7 +2,8 @@
 
 This experiment concerns only the three distal left fingers and the segmented
 portafilter handle. All checks use the same force thresholds, friction, mass,
-inertia, commands and timestep. The default installation remains 4.1.0.
+inertia, commands and timestep. The default installation remains 4.1.0. For the subsequent basket support
+investigation and the opt-in stopping-rule correction, see [Rail normal](#rail-normal).
 
 ## Candidates
 
@@ -158,6 +159,113 @@ support with --preload-mm 0.6 --balance-n 6 and **no finger proxies** passed
 both --dose-only gates at ticks 19,104 and 19,112. Peak corrections: 0.458 and
 0.448 mm; minimum rail loads: 1.690 and 1.998 N. Neither is a full cycle.
 
+## Rail normal
+
+The cylinder–mesh issue is already present **before multicontact clipping**.
+The minimal regression in `test_rail_contact_orientation` replays the original
+float32 transforms at Turn2 ticks 15,672 (CUDA) and 15,674 (CPU). The internal
+pair order is basket → fork_b; parity reports consistently use the opposite
+orientation, fork_b → basket. On CPU tick 15,674 the EPA iteration trace was:
+
+| Selected face | Lower bound, µm | Face's own support, µm | Running upper, µm | Internal Z |
+|---|---:|---:|---:|---:|
+| 14 | 11.2589 | 12.4274 | 12.4274 | −0.999993 |
+| 0 | 11.5729 | 4838.44 | 12.4274 | +0.999982 |
+
+The global gap was 0.8545 µm, below the 1 µm tolerance, but face 0's own gap was
+about 4827 µm. A tight **scalar** bound did not certify the current face's
+**direction**. The fifth-vertex center change alone did not repair this tetrahedron.
+
+Two optional variants on top of #1982 + #1846:
+
+- `--stop face`: test the current face's support as in the upstream discussion.
+  This fixes the two poses but increases misses in the deep-overlap test.
+- `--stop best`: track which face supplied the running minimum upper bound.
+  At global convergence, only when the current face fails its own convergence
+  test, recover the witness from the bound-supplying face instead. The face
+  array is append-only; removing a face sets a flag, preserving its vertices,
+  plane and feature IDs. This is a candidate heuristic, not a proof of global
+  correctness. It does not flip a normal post hoc or branch on geom type, ID,
+  world axis, contact force or task phase. The old termination and overflow
+  checks remain. Both original poses recover three upward contacts.
+- `--stop certified`: also examine a GJK triangle that stopped above tolerance
+  **without** finding a separating plane. Query support perpendicular to the
+  triangle toward the origin. Pass the pair to EPA only if the resulting
+  tetrahedron strictly contains the origin. This is a geometric check rather
+  than forcing all ambiguous GJK distances to zero. It still uses float32.
+- `--stop guarded`: additionally check both support extrema in the triangle
+  normal direction when starting EPA. If the full Minkowski sum projects
+  strictly to one side of zero, the origin is outside and EPA must not
+  manufacture a penetration. There is no object-specific branch in the solver.
+
+### Expanded controls
+
+With `--interface fork-sweep` the checker translates the basket along Z by
+17 offsets from −120 to +120 µm for each of the 100 switch poses of each case.
+These are 3,400 *synthetic* poses, 6,800 pair tests and 5,928 native penetrations.
+For this particular arrangement both support surfaces are below the basket.
+Count downward rail → basket normals for each engine independently. Native
+itself reports 33 downward normals on this sweep, so disagreement with native
+is not equivalent to a downward Warp normal. The strict comparison still flags
+all opposed pairs and misses. These results do **not** pass strict parity.
+
+| Candidate | CPU downward / missed | GTX 1650 downward / missed |
+|---|---:|---:|
+| Stock 4.1 | 15 / 139 | 14 / 130 |
+| EPA + CCD normals | 15 / 13 | 14 / 8 |
+| EPA + CCD normals + best | 0 / 13 | 0 / 8 |
+| best + certified GJK | 0 / 5 | 0 / 7 (isolated rails) |
+| best + certified GJK + separation guard | 0 / 5 | 0 / 7 |
+
+No extra penetrations were reported on this sweep. On the original 1,644
+poses, best had zero misses, extra pairs or opposing normals for grip, rails
+and button. All 18 original windows completed on CPU and GTX 1650. This is
+not a full-cycle acceptance result.
+
+The independent [ellipsoid stress test](https://github.com/google-deepmind/mujoco_warp/pull/1982#issuecomment-7775081495)
+uses 20,480 guaranteed overlaps and 64 horizon edges to avoid conflating
+capacity overflow with collision failure. At 128 iterations and 1e-10 tolerance,
+CPU misses were 198 for EPA + normals, 795 for face and 198 for best. GTX 1650
+misses were 133 for both EPA + normals and best. At station options (35,
+1e-6) all these runs reported zero misses. The 64-edge scratch size applies
+only to the synthetic stress test, not to the production runtime.
+
+### Closed-loop controls for best
+
+On the original unmodified finger meshes, the L4 completed all 18 windows
+(maximum basket discrepancy 0.0351 mm). On GTX 1650 Turn3 progressed to a full
+dose and return (tick 27,514) **without** additional wrist feedback, then
+stopped at 46,987 on tamper_base/rim_6. Turn2 hit button overload at 16,223;
+with existing tactile support capped at 0.6 mm it completed dosing and returned
+(tick 27,325), then stopped at 46,736 on tamper_base/rim_7. Neither was
+accepted. These single, non-deterministic attempts are not a success rate.
+
+Two reproducible failures on Warp CPU with best were reduced to isolated
+contact queries in `experiments/probes/epa_terminal.py`:
+
+- Turn2 step 17,436: native distance −3.467 µm but zero rail contacts.
+  GJK reported dimension 3, not separated, residual +1.604 µm (> 1 µm), so
+  skipped EPA. The containment check restores the two native contacts.
+- Turn3 step 16,264: a +0.720 µm gap at the button produced −2,843 µm
+  penetration and a 25.89 N overload. The support-interval guard prevents
+  this false contact. The two CPU poses did not fail on GTX 1650 before the
+  guard, illustrating why a GPU-only test would miss the regression.
+
+The guarded kernel reproduces both expected results on CPU and CUDA. In the
+full model it passed all 18 windows on CPU and GTX 1650 (maximum basket
+error 0.0127 and 0.0128 mm respectively). All 4,891 grip, 1,074 rail and 200
+button pair-frames in the **unshifted** corpus were present with no extra
+penetrations or opposed normals. The synthetic sweep still has misses.
+
+With guarded on CPU, no wrist support or replacement finger shapes, the
+Turn3 dose-only run completed at 19,111 (minimum rail load 0.401 N).
+Turn2 made it to step 18,737 and 89.51% of the dose. It lost support with
+positive native gaps of 0.694 and 166.24 µm, unlike the earlier missed
+penetration. This is not a full cycle. These checks do not prove the guard
+fixes the separate CUDA overload. The L4 windows and CUDA continuous runs
+above used best, not guarded. The ordinary stock path is unchanged. Use distinct output paths for all
+archived experiments, including when switching device or kernel.
+
 ## Reproduction
 
 Run from the repo root, after recording the original 4.1 windows for Turn2/3
@@ -172,13 +280,16 @@ mkdir -p "$D"
 $P -m experiments.probes.warp_epa "$D/epa"
 $P -m experiments.probes.warp_epa "$D/both" --coplanar
 $P -m experiments.probes.warp_epa "$D/normals" --normals
+$P -m experiments.probes.warp_epa "$D/best" --normals --stop best
+$P -m experiments.probes.warp_epa "$D/face" --normals --stop face
+$P -m experiments.probes.warp_epa "$D/guarded" --normals --stop guarded
 COFOROBO_DEVICE=cpu $P -m coforobo.scripts.contact_parity "$D/poses" --record
 # No project overrides when installing the comparison wheels.
 uv --no-config pip install --python "$P" --target "$D/42" --no-deps \
     mujoco==4.2.0 mujoco-core==4.2.0 mujoco-warp==4.2.0
 for device in cpu cuda:0; do
   export COFOROBO_DEVICE=$device
-  for variant in stock 42 epa both normals; do
+  for variant in stock 42 epa both normals best guarded; do
     flags=()
     if [[ $variant == 42 ]]; then flags+=(--archive-probe-42); fi
     PYTHONPATH="$D/$variant:." $P -m coforobo.scripts.contact_parity "$D/poses" \
@@ -194,6 +305,15 @@ PYTHONPATH="$D/normals:." $P -m coforobo.scripts.contact_parity "$D/poses" --str
 PYTHONPATH="$D/epa:." $P -m coforobo.scripts.contact_parity "$D/poses" --strict --check "$D/strict.json"
 # Expected to report the inverted rail normal on the combined overlay.
 PYTHONPATH="$D/normals:." $P -m coforobo.scripts.contact_parity "$D/poses" --interface fork --normals --check "$D/fork.json"
+# Test best on the original interfaces, then probe the extra offsets separately.
+for key in grip fork button; do
+  PYTHONPATH="$D/best:." $P -m coforobo.scripts.contact_parity "$D/poses" --interface "$key" --strict --normals --check "$D/best-$key.json"
+done
+PYTHONPATH="$D/best:." $P -m coforobo.scripts.contact_parity "$D/poses" --interface fork-sweep --normals --check "$D/best-sweep.json"
+PYTHONPATH="$D/best:." $P -m experiments.probes.epa_stress "$D/best-deep.json"
+PYTHONPATH="$D/guarded:." $P -m experiments.probes.epa_terminal "$D/terminal.json" --strict
+# Guarded dose-only comparison without extra wrist support. Repeat with case 3.
+PYTHONPATH="$D/guarded:." COFOROBO_DEVICE=cpu $P -m coforobo.scripts.mjlab_windows --continuous --case 2 --dose-only --output "$D/guarded2.json"
 # Original meshes with bounded tactile wrist support. Repeat with --case 3.
 PYTHONPATH="$D/normals:." $P -m coforobo.scripts.mjlab_windows --continuous --case 2 --dose-only \
     --preload-mm 0.6 --balance-n 6 --output "$D/normals_seat2.json"

@@ -25,10 +25,10 @@ runtime = (modal.Image.debian_slim(python_version='3.12')
 if modal.is_local() and (overlay:=os.environ.get('COFOROBO_EPA_OVERLAY')):
     import hashlib
 
-    from experiments.probes.warp_epa import BASE, FILE, NORMAL_FILES, PATCHES
+    from experiments.probes.warp_epa import BASE, FILE, NORMAL_FILES, PATCHES, STOP_HASHES
     digest = hashlib.sha256((Path(overlay)/FILE).read_bytes()).hexdigest()
-    if digest==NORMAL_FILES[FILE]:
-        files = NORMAL_FILES
+    if digest==NORMAL_FILES[FILE] or digest in STOP_HASHES.values():
+        files = {**NORMAL_FILES,FILE:digest}
     elif digest in {p[2] for p in PATCHES.values()}:
         files = {FILE:digest}
     else:

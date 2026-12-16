@@ -231,6 +231,45 @@ class MjlabStation(unittest.TestCase):
             np.testing.assert_allclose(seen[0][1][0,:,7:].cpu().numpy(),bus.last_acc,atol=1e-6)
             np.testing.assert_array_equal(seen[1][0].cpu().numpy(),packet[:,0].cpu().numpy()[:,bus.tau])
 
+    def test_rail_contact_orientation(self):
+        """Turn2 15672 (CUDA) and 15674 (CPU): tight depth, opposite normal."""
+        import mujoco_warp as mw
+        import warp as wp
+
+        from coforobo.physics import check_capacity, simulation
+        m,_ = self.domain.build()
+        rail,basket = m.geom('fork_b').id,m.geom('basket_base').id
+        # Isolate the original cylinder/mesh without reconstructing the robot's
+        # joint pose. Float32 world transforms are the inputs to narrowphase.
+        other = np.ones(m.ngeom,bool)
+        other[[rail,basket]] = False
+        m.geom_contype[other] = m.geom_conaffinity[other] = 0
+        sim = simulation(m,2,render_only=True)
+        d = sim.wp_data
+        with wp.ScopedDevice(sim.wp_device):
+            pos = d.geom_xpos.numpy().copy()
+            quat = d.geom_xquat.numpy().copy()
+            pos[:,rail] = [.4220053553581238,.24646608531475067,1.15910005569458]
+            quat[:,rail] = [0,.7071067690849304,0,.7071067690849304]
+            pos[:,basket] = [[.41363203525543213,.26715287566185,1.161383032798767],
+                             [.4136320650577545,.26715287566185,1.1613829135894775]]
+            quat[:,basket] = [[.9798434376716614,-.00039307301631197333,-.0022124340757727623,-.19975464046001434],
+                              [.9798433184623718,-.00039658162859268486,-.002212457824498415,-.19975502789020538]]
+            d.geom_xpos.assign(pos)
+            d.geom_xquat.assign(quat)
+            mw.collision(sim.wp_model,d)
+            check_capacity(d)
+            n = int(d.nacon.numpy()[0])
+            c = d.contact
+            for i,depth in enumerate([10.3495267,10.3343040]):
+                mask = c.worldid.numpy()[:n]==i
+                geoms = c.geom.numpy()[:n][mask]
+                self.assertEqual(len(geoms),3)
+                self.assertTrue(np.all(np.sort(geoms,axis=1)==sorted([rail,basket])))
+                sign = np.where(geoms[:,0]==rail,1.,-1.)
+                self.assertTrue(np.all(c.frame.numpy()[:n][mask,0,2]*sign>.99999))
+                self.assertAlmostEqual(-1e6*float(c.dist.numpy()[:n][mask].min()),depth,delta=.01)
+
     def test_batched_reset_and_applied_force(self):
         m,_ = self.domain.build(fixed=True)
         worlds = Worlds(m,2)

@@ -113,6 +113,8 @@ def run_feedback(c,goal,commands,case,radius_mm,thumb_only,capsules,preload_mm=0
         if t%1000==0:
             print('continuous',t,round(monotonic()-started,2),flush=True)
     failed_contacts = contact_diagnostics(c) if failure=='Lost grasp or dropped tool' else []
+    interfaces = station_diagnostics(c) if failure in (
+        'Interrupted dose','Button overload','Button pressed without seated basket') else []
     fork_gaps = {c.model.geom(i).name:1e6*mj.mj_geomDistance(c.model,c.data,c.base_id,i,.1,None)
                  for i in sorted(c.rails)} if failure=='Interrupted dose' else {}
     # Keep the lead-up to a drop: the contact set on the final tick alone
@@ -121,7 +123,7 @@ def run_feedback(c,goal,commands,case,radius_mm,thumb_only,capsules,preload_mm=0
     tail['max_joint_speed'] = [float(abs(v[c.vel]).max()) for v in c.trace['qvel'][-10:]]
     return dict(case=case,radius_mm=radius_mm,thumb_only=thumb_only,capsules=capsules,engine=c.physics.name,
                 failed_contacts=failed_contacts,fork_gaps_um=fork_gaps,physics=c.physics.provenance(),
-                failure_tail=tail if failure else None,
+                failure_tail=tail if failure else None,station_contacts=interfaces,
                 dose_diagnostics=dose_metrics(c),preload_mm=preload_mm,middle=middle,balance_n=balance_n if preload_mm else None,
                 scope='dose' if dose_only else 'cycle',dose_complete=bool(c.dose==1. and not c.coffee_fault),
                 slow_release=slow_release if preload_mm else None,
@@ -181,6 +183,27 @@ class RecordedCell(BareCell):
 
     def command(self,desired,speed):
         return self.applied
+
+
+def station_diagnostics(c):
+    """Inspect terminal support/button contacts, never re-integrate the state."""
+    m,d = c.model,c.data
+    output = []
+    for first,second in [('fork','basket_base'),('fork_b','basket_base'),('finger_pad','cap')]:
+        a,b = m.geom(first).id,m.geom(second).id
+        contacts = []
+        for i,point in enumerate(d.contact):
+            if set(point.geom)!={a,b}:
+                continue
+            force = np.zeros(6)
+            if point.efc_address>=0:
+                mj.mj_contactForce(m,d,i,force)
+            normal = point.frame[:3]*(1 if point.geom[0]==a else -1)
+            contacts.append(dict(normal=normal.tolist(),distance_um=float(point.dist*1e6),
+                                 active=bool(point.efc_address>=0),load_n=float(force[0])))
+        output.append(dict(pair=[first,second],contacts=contacts,
+                           native_distance_um=1e6*mj.mj_geomDistance(m,d,a,b,.1,None)))
+    return output
 
 
 def contact_diagnostics(c):
