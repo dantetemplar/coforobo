@@ -4,13 +4,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import av
 import cv2
 import numpy as np
 import pyarrow.parquet as pq
 
 from coforobo.control.proprio import JOINTS
 from coforobo.dataset import Episode, pack, unpack
-from coforobo.lerobot21 import CHANNELS, DEPTH, LEFT, RIGHT, Recording, Writer, data_path
+from coforobo.lerobot21 import CHANNELS, DEPTH, LEFT, RIGHT, Recording, Writer, data_path, video_path
 
 
 class LeRobot21(unittest.TestCase):
@@ -21,9 +22,10 @@ class LeRobot21(unittest.TestCase):
         self.command = np.arange(221,dtype='f')[:,None]*np.ones((1,45),'f')
         self.channels = {k:np.zeros((221,*shape),'f') for k,shape in CHANNELS.items()}
         self.channels['q'] = self.command
-        self.depth = np.arange(3*8*8,dtype='uint16').reshape(3,8,8)*311
+        self.depth = np.random.default_rng(42).integers(0,65536,(3,64,96),dtype='uint16')
+        self.depth[0,0,0] = 0
         self.depth[1,2,2] = 65535
-        ok,jpeg = cv2.imencode('.jpg',np.full((8,8,3),123,'u1'))
+        ok,jpeg = cv2.imencode('.jpg',np.full((64,96,3),123,'u1'))
         assert ok
         self.frames = [jpeg]*3
 
@@ -36,7 +38,14 @@ class LeRobot21(unittest.TestCase):
         self.assertEqual((info['codebase_version'],info['total_frames'],info['total_episodes']),('v2.1',6,2))
         self.assertEqual(info['fps'],10)
         tab = pq.read_table(data_path(self.root,1))
-        self.assertEqual(set(tab.column_names),set(info['features']))
+        self.assertEqual(set(tab.column_names),set(info['features'])-{LEFT,DEPTH})
+        self.assertEqual(info['total_videos'],4)
+        for key,codec,fmt in [(LEFT,'av1','yuv420p'),(DEPTH,'h264','gbrp')]:
+            with av.open(str(video_path(self.root,key,1))) as track:
+                stream = track.streams.video[0]
+                self.assertEqual(stream.codec_context.codec.canonical_name,codec)
+                self.assertEqual(stream.codec_context.pix_fmt,fmt)
+                self.assertEqual(stream.frames,3)
         self.assertFalse({'qpos','qvel','grip_n','dose','ctrl'} & set(tab.column_names))
         self.assertEqual(tab['index'].to_pylist(),[3,4,5])
         self.assertEqual(tab['frame_index'].to_pylist(),[0,1,2])
@@ -62,9 +71,15 @@ class LeRobot21(unittest.TestCase):
         w.finish()
         ep = Episode(self.root)
         self.assertEqual(len(ep),2)  # frame captured at 200 arrives after the episode ends
-        self.assertIn(RIGHT,pq.read_schema(data_path(self.root)).names)
+        self.assertTrue(video_path(self.root,RIGHT).is_file())
+        self.assertNotIn(RIGHT,pq.read_schema(data_path(self.root)).names)
         x,y,valid = ep.sample(1)
-        np.testing.assert_array_equal(x['rgb'],unpack(jpeg))
+        self.assertEqual(x['rgb'].shape,unpack(jpeg).shape)
+        # AV1 4:2:0 is lossy; the stereo eyes must retain their own luminance.
+        for i,eye in enumerate(x['rgb']):
+            expected = cv2.cvtColor(unpack(jpeg)[i],cv2.COLOR_RGB2GRAY)
+            actual = cv2.cvtColor(eye,cv2.COLOR_RGB2GRAY)
+            self.assertGreater(cv2.PSNR(expected,actual),24.)
         np.testing.assert_array_equal(x['sensors'][:,0],np.arange(26,117,10))
         self.assertEqual((x['previous'][0],y[0,0],valid.sum()),(120.,121.,5))
 

@@ -85,7 +85,7 @@ check: lock h2-test wbc-test v3-test mjlab-test
 mcp-test:
 	$(PY) -m unittest -q mcp_flow.test_bare mcp_flow.test_teacher
 
-LEROBOT_ROOT ?= out/lerobot/h2-coffee-v21
+LEROBOT_ROOT ?= out/lerobot/h2-coffee-av1-v21
 LEROBOT_INPUT ?= out/contact_rl
 lerobot21:
 	$(PY) -m coforobo.scripts.lerobot21 $(LEROBOT_ROOT) $(LEROBOT_INPUT)

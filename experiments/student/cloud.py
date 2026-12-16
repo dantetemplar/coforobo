@@ -15,11 +15,11 @@ from experiments.student.split import representatives
 app = modal.App('coforobo-visual-bc01')
 data = modal.Volume.from_name('coforobo-bare')
 weights = modal.Volume.from_name('coforobo-stereopatch')
-run = modal.Volume.from_name('coforobo-visual-warp41', create_if_missing=True)
+run = modal.Volume.from_name('coforobo-visual-warp41-av1', create_if_missing=True)
 mounts: dict = {'/data':data, '/weights':weights, '/student':run, '/warp-cache':kernels}
 ROOT = Path('/student')
 SOURCE = Path('/data/bare_dataset_single_100/episodes')
-STUDENT = Path('/data/bare_student_warp41/episodes')
+STUDENT = Path('/data/bare_student_warp41_av1/episodes')
 OUT = Path('out/student01')
 SPLIT = Path(__file__).with_name('split01.json')
 EXPERT = 'out/expert/fit01/checkpoint_0024.pt'

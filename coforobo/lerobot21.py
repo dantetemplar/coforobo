@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
 import cv2
@@ -12,6 +13,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from coforobo.control.proprio import JOINTS
+from coforobo.episode_video import CRF, GOP, VIDEO_PATH, Decoder, Encoder, video_info
 
 FPS = 10
 STRIDE = 100
@@ -32,9 +34,15 @@ def telemetry_path(root: Path, episode: int = 0) -> Path:
     return root / 'coforobo' / 'telemetry' / data_path(root,episode).name
 
 
+def video_path(root: Path,key: str,episode: int=0) -> Path:
+    return root / VIDEO_PATH.format(episode_chunk=episode//CHUNK,video_key=key,episode_index=episode)
+
+
 def checksum(root: Path, episode: int = 0) -> str:
     digest = hashlib.sha256()
-    for path in (data_path(root,episode),telemetry_path(root,episode)):
+    features = json.loads((root/'meta/info.json').read_text())['features']
+    tracks = [video_path(root,k,episode) for k,v in features.items() if v['dtype']=='video']
+    for path in (data_path(root,episode),telemetry_path(root,episode),*tracks):
         with path.open('rb') as f:
             for block in iter(lambda: f.read(1<<20),b''):
                 digest.update(block)
@@ -47,13 +55,6 @@ def _json(path, value):
         out.write('\n')
 
 
-def _png(bgr):
-    ok,encoded = cv2.imencode('.png',bgr,[cv2.IMWRITE_PNG_COMPRESSION,1])
-    if not ok:
-        raise ValueError('PNG encoding failed')
-    return encoded.tobytes()
-
-
 def _images(item):
     encoded,depth = item
     image = cv2.imdecode(np.frombuffer(encoded,np.uint8),cv2.IMREAD_COLOR)
@@ -61,19 +62,19 @@ def _images(item):
         raise ValueError('Corrupt camera exposure')
     if depth is None:
         left,right = np.hsplit(image,2)
-        frames = {LEFT:(left,_png(left)),RIGHT:(right,_png(right))}
+        frames = {LEFT:left,RIGHT:right}
     else:
         if depth.shape!=image.shape[:2] or depth.dtype!=np.uint16:
             raise ValueError('Expected aligned uint16 millimetres')
-        # PNG RGB bytes = [low, high, valid]. No lossy video or 8-bit depth quantization.
+        # Lossless RGB bytes = [low, high, valid]. No lossy video or 8-bit depth quantization.
         packed = np.stack([(depth>0)*255,depth>>8,depth&255],axis=-1).astype('u1')
-        frames = {LEFT:(image,bytes(encoded)),DEPTH:(packed,_png(packed))}
+        frames = {LEFT:image,DEPTH:packed}
     result = {}
-    for key,(bgr,payload) in frames.items():
+    for key,bgr in frames.items():
         mean,std = cv2.meanStdDev(bgr)
         bounds = np.array([cv2.minMaxLoc(c)[:2] for c in cv2.split(bgr)])
         moments = np.column_stack((bounds,mean,std**2+mean**2))[::-1]
-        result[key] = (payload,bgr.shape,moments)
+        result[key] = (bgr,bgr.shape,moments)
     return result
 
 
@@ -102,6 +103,8 @@ def _schema(features):
     hf = {}
     for key,spec in features.items():
         dtype,shape = spec['dtype'],spec['shape']
+        if dtype=='video':
+            continue
         if dtype=='image':
             field = pa.struct([('bytes',pa.binary()),('path',pa.string())])
             hf[key] = {'_type':'Image'}
@@ -124,7 +127,7 @@ def _decode(payload):
 
 
 def unpack_depth(rgb):
-    """Recover exact uint16 mm from an RGB PNG. Zero denotes invalid disparity."""
+    """Recover uint16 mm from a lossless RGB frame. Zero denotes invalid disparity."""
     mm = rgb[...,0].astype(np.uint16) | (rgb[...,1].astype(np.uint16)<<8)
     if not np.array_equal(rgb[...,2],(mm>0)*255):
         raise ValueError('Depth payload validity mismatch')
@@ -132,7 +135,7 @@ def unpack_depth(rgb):
 
 
 class Recording:
-    """LeRobot frames plus the 1 kHz channels required by the existing H2 policy."""
+    """MP4 or legacy embedded frames plus 1 kHz channels for the H2 policy."""
     def __init__(self,root: Path,episode: int=0):
         root = Path(root)
         info = json.loads((root/'meta/info.json').read_text())
@@ -156,6 +159,8 @@ class Recording:
         if len(self.decisions)!=self.file.metadata.num_rows:
             raise ValueError('More frames than valid commands')
         self.rgbd = DEPTH in info['features']
+        self.tracks = {key:Decoder(video_path(root,key,episode),FPS,len(self.decisions))
+                       for key,v in info['features'].items() if v['dtype']=='video'}
         self.ends = np.cumsum([self.file.metadata.row_group(i).num_rows for i in range(self.file.num_row_groups)])
         self._group = -1
         self._rows = None
@@ -163,6 +168,8 @@ class Recording:
     def _image(self,key,i):
         if not 0<=i<len(self.decisions):
             raise IndexError(i)
+        if key in self.tracks:
+            return self.tracks[key].read(int(i))
         group = int(np.searchsorted(self.ends,i,side='right'))
         if self._group!=group:
             self._rows = self.file.read_row_group(group,columns=[LEFT,DEPTH if self.rgbd else RIGHT])
@@ -182,7 +189,7 @@ class Recording:
 
 
 class Writer:
-    """Append complete episodes, then publish info.json last. Never overwrite an existing dataset."""
+    """Encode each completed episode as MP4, then publish info.json last."""
     def __init__(self,root: Path,task: str = TASK):
         self.root = Path(root)
         self.meta = self.root/'meta'
@@ -237,40 +244,37 @@ class Writer:
                 raise FileExistsError(dest)
         stats = {k:_stats(v) for k,v in columns.items()}
         moments = {}
-        writer = None
-        try:
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                for start in range(0,length,32):
-                    stop = min(length,start+32)
-                    batch = list(pool.map(_images,((images[i],None if depth is None else depth[i])
-                                                   for i in range(start,stop))))
-                    for key,(_,shape,_) in batch[0].items():
-                        features[key] = dict(dtype='image',shape=list(shape),names=['height','width','channels'])
-                    if self.features is None:
-                        self.features = features.copy()
-                    if features!=self.features:
-                        raise ValueError('Mixed camera or actuator schemas')
-                    schema = _schema(features)
-                    if writer is None:
-                        writer = pq.ParquetWriter(path,schema,compression='snappy',use_dictionary=False)
-                    arrays = {k:_numeric(v[start:stop]) for k,v in columns.items()}
-                    for key in batch[0]:
-                        if any(list(row[key][1])!=features[key]['shape'] for row in batch):
-                            raise ValueError('Inconsistent camera resolution')
-                        moments.setdefault(key,[]).extend(row[key][2] for row in batch)
-                        arrays[key] = pa.array([{'bytes':row[key][0],'path':None} for row in batch],
-                                               type=schema.field(key).type)
-                    writer.write_table(pa.Table.from_pydict(arrays,schema=schema))
-        finally:
-            if writer is not None:
-                writer.close()
+        tracks = {}
+        with ExitStack() as stack:
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=3))
+            for start in range(0,length,32):
+                stop = min(length,start+32)
+                batch = list(pool.map(_images,((images[i],None if depth is None else depth[i])
+                                               for i in range(start,stop))))
+                for key,(_,shape,_) in batch[0].items():
+                    features[key] = dict(dtype='video',shape=list(shape),names=['height','width','channels'],
+                                         info=video_info(shape[1],shape[0],FPS,key==DEPTH))
+                if self.features is None:
+                    self.features = features.copy()
+                if features!=self.features:
+                    raise ValueError('Mixed camera or actuator schemas')
+                for key in batch[0]:
+                    if key not in tracks:
+                        tracks[key] = stack.enter_context(Encoder(video_path(self.root,key,ep),batch[0][key][1],
+                                                                  FPS,depth=key==DEPTH))
+                    for row in batch:
+                        tracks[key].append(row[key][0])
+                        moments.setdefault(key,[]).append(row[key][2])
+        table = pa.Table.from_pydict({k:_numeric(v) for k,v in columns.items()},schema=_schema(features))
+        pq.write_table(table,path,compression='zstd',use_dictionary=False)
         stats.update({k:_image_stats(v) for k,v in moments.items()})
         pq.write_table(pa.table({k:_numeric(v) for k,v in telemetry.items()}),aux,
                        compression='zstd',use_dictionary=False,use_byte_stream_split=True)
         self._append('episodes',dict(episode_index=ep,tasks=[self.task],length=length))
         self._append('episodes_stats',dict(episode_index=ep,stats=stats))
         self._append('coforobo',dict(episode_index=ep,lag_ms=int(lag),rgb_lag_ms=int(rgb_lag),
-                    samples=n,source=source,telemetry_hz=1000,depth_encoding='png-rg16le-bvalid' if depth is not None else None))
+                    samples=n,source=source,telemetry_hz=1000,rgb_crf=CRF,gop=GOP,
+                    depth_encoding='h264rgb-lossless-rg16le-bvalid' if depth is not None else None))
         self.frames += length
         self.episodes += 1
 
@@ -278,7 +282,7 @@ class Writer:
         if not self.episodes:
             raise ValueError('No episodes')
         _json(self.meta/'info.json',dict(codebase_version='v2.1',robot_type='unitree_h2_dex3',
-              total_episodes=self.episodes,total_frames=self.frames,total_tasks=1,total_videos=0,
+              total_episodes=self.episodes,total_frames=self.frames,total_tasks=1,total_videos=2*self.episodes,
               total_chunks=(self.episodes+CHUNK-1)//CHUNK,chunks_size=CHUNK,fps=FPS,
-              splits={'train':f'0:{self.episodes}'},data_path=DATA_PATH,video_path=None,features=self.features))
+              splits={'train':f'0:{self.episodes}'},data_path=DATA_PATH,video_path=VIDEO_PATH,features=self.features))
         return self.root

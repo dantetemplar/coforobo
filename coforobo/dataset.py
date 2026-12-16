@@ -100,7 +100,7 @@ def write_cache(folder: Path, dest: Path, domain: Domain, source: str, audit_dig
         if not mask[0] or not np.isfinite(y).all() or x['sensors'].shape != (10, 221):
             raise ValueError('Broken action alignment')
     report = dict(source=source, seed=domain.seed, stress=bool(domain.pulse), samples=len(poses),
-                  codec='LeRobot v2.1 / lossless PNG from JPEG Q96 4:4:4',
+                  codec='LeRobot v2.1 / AV1 yuv420p GOP2 CRF30',
                   stereo=len(frames), decisions=len(data), sha256=checksum(dest), audit=audit_digest,
                   sensor_order=JOINTS, actuator_order=[m.actuator(i).name for i in range(m.nu)])
     save(dest/'ready.json', report)

@@ -3,7 +3,7 @@
 The exporter reads recorded trajectories from coforobo-bare:/bare_dataset_single_100,
 renders fisheye stereo (h2-rgbd-1) at 10 Hz, runs frozen LAS2-H in both directions
 for a left-right consistency mask, and writes compact student data under
-coforobo-bare:/bare_student_warp41/episodes/<name>/{meta,data,coforobo,info.json}.
+coforobo-bare:/bare_student_warp41_av1/episodes/<name>/{meta,data,videos,coforobo,info.json}.
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from experiments.probes.modal_apps.warp_runtime import kernels, vision_runtime
 app = modal.App('coforobo-bare-student')
 volume = modal.Volume.from_name('coforobo-bare', create_if_missing=True)
 SOURCE = '/data/bare_dataset_single_100/episodes'
-OUT_ROOT = '/data/bare_student_warp41'
+OUT_ROOT = '/data/bare_student_warp41_av1'
 
 image = (
     vision_runtime().add_local_dir('coforobo', '/app/coforobo', ignore=['**/__pycache__/**'])
@@ -206,7 +206,11 @@ def cached_episode(dest: Path):
         info = json.loads((dest / 'info.json').read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return None
+    if not all((dest/'videos/chunk-000'/key/'episode_000000.mp4').is_file()
+               for key in ('observation.images.left','observation.images.depth_mm')):
+        return None
     if (info.get('episode') == dest.name and info.get('data_sha256') and info.get('depth_source')=='las2-h'
+            and info.get('depth_encoding')=='h264rgb-lossless-rg16le-bvalid'
             and info.get('format')=='lerobot-v2.1' and info.get('renderer')=='warp' and info.get('sensor')=='cuda'):
         return info
     return None
@@ -261,7 +265,7 @@ def _export(name, out_root, shared):
 @app.local_entrypoint()
 def main(action: str = 'smoke', name: str = 'ep0000_s17950000_l0_f0',
          out_root: str = OUT_ROOT, batch: int = 8, limit: int = 0, shared: bool = False,
-         summary: str = 'out/contact_rl/bare_student_warp41_summary.json') -> None:
+         summary: str = 'out/contact_rl/bare_student_warp41_av1_summary.json') -> None:
     if action == 'shared-bench':
         print(json.dumps(shared_bench.remote(), indent=2))
         return
