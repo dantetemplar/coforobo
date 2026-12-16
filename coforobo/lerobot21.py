@@ -318,12 +318,11 @@ class Writer:
             f.write(json.dumps(obj,allow_nan=False,separators=(',',':'))+'\n')
 
     def add(self,values,desired,images,lag,rgb_lag,actuators,*,depth=None,source=None,
-            stereo_depth=False,depth_source=None,labels=None,servo=False):
-        depth_key = DEPTH
-        depth_encoding = None
-        if depth is not None:
-            depth_encoding = DEPTH_ENCODING
-        if depth is None and (stereo_depth or depth_source is not None):
+            stereo_depth=False,depth_source=None,labels=None,servo=False,render_pair=None):
+        has_depth = depth is not None or render_pair is not None
+        if render_pair is not None and (depth is not None or not stereo_depth or depth_source!='simulator'):
+            raise ValueError('Lazy render requires simulator stereo + depth')
+        if not has_depth and (stereo_depth or depth_source is not None):
             raise ValueError('Missing depth for requested camera schema')
         n = len(desired)
         ep = self.episodes
@@ -345,6 +344,24 @@ class Writer:
         sensors = np.column_stack([telemetry[k] for k in CHANNELS])
         columns,features = decision_data(sensors,telemetry['desired'],ticks,lag,ep,self.frames,actuators,
                                         servo=servo or (depth is not None and not stereo_depth),labels=labels)
+        self._emit(columns,features,n,lag,rgb_lag,images,depth,stereo_depth,depth_source,source,render_pair)
+
+    def add_prepared(self,columns,features,samples,lag,rgb_lag,source,render_pair):
+        """Publish a complete, already-windowed stereo episode with bounded RGB-D rendering."""
+        n = len(range(rgb_lag,samples,STRIDE))
+        if (self.episodes or not 1<=lag<STRIDE or not 1<=rgb_lag<STRIDE or n==0
+                or set(features)!=set(columns) or any(len(v)!=n or not np.isfinite(v).all() for v in columns.values())
+                or columns['observation.state_hf'].shape!=(n,10,221) or columns['action'].shape!=(n,450)
+                or not np.array_equal(columns['frame_index'],np.arange(n)) or columns['episode_index'].any()):
+            raise ValueError('Invalid prepared episode')
+        self._emit(columns,dict(features),samples,lag,rgb_lag,range(n),None,True,'simulator',source,render_pair)
+
+    def _emit(self,columns,features,n,lag,rgb_lag,images,depth,stereo_depth,depth_source,source,render_pair):
+        length = len(columns['frame_index'])
+        ep = self.episodes
+        depth_key = DEPTH
+        has_depth = depth is not None or render_pair is not None
+        depth_encoding = DEPTH_ENCODING if has_depth else None
         path = data_path(self.root,ep)
         path.parent.mkdir(exist_ok=True,parents=True)
         if path.exists():
@@ -356,8 +373,13 @@ class Writer:
             pool = stack.enter_context(ThreadPoolExecutor(max_workers=3))
             for start in range(0,length,32):
                 stop = min(length,start+32)
-                batch = list(pool.map(_images,((images[i],None if depth is None else depth[i],depth is None or stereo_depth,depth_key)
-                                               for i in range(start,stop))))
+                if render_pair is not None:
+                    # Generator runs on the calling thread: one owner of the GPU camera.
+                    exposures = ((*render_pair(i),True,depth_key) for i in range(start,stop))
+                else:
+                    exposures = ((images[i],None if depth is None else depth[i],not has_depth or stereo_depth,depth_key)
+                                 for i in range(start,stop))
+                batch = list(pool.map(_images,exposures))
                 for key,(_,shape,_) in batch[0].items():
                     features[key] = dict(dtype='video',shape=list(shape),names=['height','width','channels'],
                                          info=video_info(shape[1],shape[0],FPS,key==depth_key))
@@ -378,9 +400,9 @@ class Writer:
         self._append('episodes_stats',dict(episode_index=ep,stats=stats))
         self._append('coforobo',dict(episode_index=ep,lag_ms=int(lag),rgb_lag_ms=int(rgb_lag),
                     samples=n,source=source,telemetry_hz=100,action_hz=100,windows=10,rgb_crf=CRF,gop=GOP,
-                    depth_source=depth_source,depth_unit='mm' if depth is not None else None,
-                    depth_dtype='uint16' if depth is not None else None,
-                    depth_axis='optical_z' if depth is not None else None,
+                    depth_source=depth_source,depth_unit='mm' if has_depth else None,
+                    depth_dtype='uint16' if has_depth else None,
+                    depth_axis='optical_z' if has_depth else None,
                     depth_encoding=depth_encoding))
         self.frames += length
         self.episodes += 1

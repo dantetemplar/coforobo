@@ -277,6 +277,38 @@ def _export(row, out_root, source_root, shared):
     return dict(status='ok',episode=name,info=info)
 
 
+@app.function(image=sim_image,gpu='L4',cpu=2,memory=8192,timeout=1200,retries=0,max_containers=3,
+              volumes={'/data':volume,'/warp-cache':kernels})
+def render_coffee(row: dict):
+    setup()
+    import cv2
+    import torch
+
+    from experiments.probes.coffee_release import render
+    cv2.setNumThreads(1)
+    torch.set_num_threads(1)
+    volume.reload()
+    result = render(Path('/data/coffee300-v1'),Path('/data/coffee300-render'),row)
+    volume.commit()
+    return result
+
+
+@app.function(image=sim_image,cpu=2,memory=4096,timeout=3600,retries=0,max_containers=1,volumes={'/data':volume})
+def coffee_index(finalize: bool):
+    from experiments.probes.coffee_release import release, select
+    volume.reload()
+    rows = select(Path('/data/coffee300-v1'))
+    root = Path('/data/coffee300-render')
+    pending = [row for row in rows if not (root/'episodes'/row['episode']/'verified.json').is_file()]
+    result = dict(accepted=len(rows),pending=pending)
+    if finalize:
+        if pending:
+            raise ValueError('Unverified shards remain')
+        result['dataset'] = release(root,rows)
+        volume.commit()
+    return result
+
+
 @app.local_entrypoint()
 def main(action: str = 'smoke', name: str = '',
          out_root: str = OUT_ROOT, batch: int = 8, limit: int = 0, shared: bool = False,
@@ -286,6 +318,16 @@ def main(action: str = 'smoke', name: str = '',
     if not shared and out_root==LAS_ROOT:
         raise ValueError('Refusing to mix simulator and stereo-derived depth')
     summary = summary or f'out/contact_rl/{Path(out_root).name}_summary.json'
+    if action in ('coffee-render','coffee-index','coffee-release'):
+        if shared or limit<0:
+            raise ValueError('Expected simulator observations and nonnegative limit')
+        report = coffee_index.remote(action=='coffee-release')
+        pending = report.pop('pending')
+        print(json.dumps(dict(report,pending=len(pending))),flush=True)
+        if action=='coffee-render':
+            for verified in render_coffee.map(pending[:limit or None],order_outputs=False):
+                print('Verified',verified['episode'],verified['frames'],flush=True)
+        return
     if action == 'shared-bench':
         print(json.dumps(shared_bench.remote(), indent=2))
         return

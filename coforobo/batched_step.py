@@ -49,12 +49,18 @@ def _upload(target,hosts,key):
 
 
 class _Group(SplitStep):
-    def __init__(self, models):
+    def __init__(self, models, *, teacher_io=False):
         super().__init__('mjlab')
         self.models = models
         _check_models(models)
         self._prepare(models[0])
         self.skin = WarpSkin(self.sim,prefix='')
+        self.teacher_io = None
+        if teacher_io:
+            from coforobo.teacher.warp_io import TeacherIO
+            if not self._graphs:
+                raise ValueError('Teacher mirror requires CUDA graphs')
+            self.teacher_io = TeacherIO(self.sim,self.skin)
         self.previous = {key:np.stack([getattr(m,key) for m in models]) for key in _DYNAMIC}
 
     def _create_simulation(self,m):
@@ -90,24 +96,31 @@ class _Group(SplitStep):
                     _upload(getattr(sim.wp_model,key),self.models,key)
                     for i,m in enumerate(self.models):
                         previous[i] = getattr(m,key)
-            for key in ('qpos','qvel','qacc_warmstart','act','time','ctrl','qfrc_applied','xfrc_applied'):
-                _upload(getattr(data,key),hosts,key)
-            self._launch('step1')
-            check_capacity(data)
-            self._read_begin(data,hosts)
+            if self.teacher_io is not None:
+                self.teacher_io.begin(hosts)
+            else:
+                for key in ('qpos','qvel','qacc_warmstart','act','time','ctrl','qfrc_applied','xfrc_applied'):
+                    _upload(getattr(data,key),hosts,key)
+                self._launch('step1')
+                check_capacity(data)
+                self._read_begin(data,hosts)
         # Let the original controller compute feedback, including applied forces.
         for lane in lanes:
             if lane.resume()!='finish':
                 raise RuntimeError('Controller exited between step1 and step2')
         with self.wp.ScopedDevice(sim.wp_device):
-            for key in ('ctrl','qfrc_applied','xfrc_applied'):
-                _upload(getattr(data,key),hosts,key)
-            self._launch('step2')
-            export = self._mirror.fetch() if self._mirror is not None else self._export
-            check_capacity(export)
-            touch = self.skin.projection.project().numpy().reshape(len(lanes),2,33)
+            if self.teacher_io is not None:
+                touch = self.teacher_io.finish(self.models,hosts)
+            else:
+                for key in ('ctrl','qfrc_applied','xfrc_applied'):
+                    _upload(getattr(data,key),hosts,key)
+                self._launch('step2')
+                export = self._mirror.fetch() if self._mirror is not None else self._export
+                check_capacity(export)
+                touch = self.skin.projection.project().numpy().reshape(len(lanes),2,33)
+                for i,host in enumerate(hosts):
+                    self._read_finish(self.mw,export,self.models[i],host,i)
             for i,lane in enumerate(lanes):
-                self._read_finish(self.mw,export,self.models[i],hosts[i],i)
                 lane.touch = touch[i].copy()
                 lane.widths[len(lanes)] += 1
 
@@ -152,7 +165,7 @@ class Lane(SplitStep):
         return value
 
 
-def run_lockstep(worker,tasks):
+def run_lockstep(worker,tasks,*,teacher_io=False):
     """Drive independent teachers to termination, regrouping on collision changes."""
     if backend()!='mjlab' or not tasks:
         raise ValueError('Expected non-empty mjlab batch')
@@ -173,7 +186,7 @@ def run_lockstep(worker,tasks):
         for topology,group in groups.items():
             models = [lane.model for lane in group]
             key = topology,tuple(map(id,models))
-            solver = cache.get(key) or _Group(models)
+            solver = cache.get(key) or _Group(models,teacher_io=teacher_io)
             solver.advance(group)
             next_cache[key] = solver
         cache = next_cache

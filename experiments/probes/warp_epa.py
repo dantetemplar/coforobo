@@ -39,6 +39,46 @@ NORMAL_FILES = {
 }
 
 
+CONVEX = 'mujoco_warp/_src/collision_convex.py'
+FLAT_HASH = '69bb4732c02185d35de5deae7080ccf0ba0c615619f6279912ca5ef195e55412'
+
+
+def flat_face(path):
+    """Use native Warp plane/cylinder geometry strictly inside a box face.
+
+    Conservatively bound the full cylinder by its circumscribed sphere. Leave
+    edge contacts, sensors, margins and single-contact configurations to CCD.
+    Material parameters, gap filtering and solver writes are the original ones.
+    """
+    _verify(path,NORMAL_FILES[CONVEX])
+    code = path.read_text()
+    marker = 'from mujoco_warp._src.collision_primitive import Geom'
+    code = code.replace(marker,'from mujoco_warp._src.collision_primitive_core import plane_cylinder\n'+marker)
+    start = code.index('  def eval_ccd_write_contact(')
+    check = code.index('    needs_epa, contact, gjk_result, geom1, geom2 = gjk_phase(',start)
+    write = code[code.index('    condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(',check):
+                 code.index('  # runs convex collision on a set',check)].rstrip()
+    write = write.replace('make_frame(normal)','make_frame(-plane_n)').replace('range(ncollision)','range(4)')
+    write = write.replace('dists[i] + margin','plane_d[i]').replace('0.5 * (witness1[i] + witness2[i]) + origin',
+                                                                 'plane_p[i] + origin')
+    branch = '''    if wp.static(use_multiccd and geomtype1 == GeomType.CYLINDER and geomtype2 == GeomType.BOX):
+      # An exterior cylinder whose entire projection fits on one box face
+      # cannot contact the face edges. Use the existing analytic plane manifold.
+      if not is_collision_sensor and margin == 0.0 and gap == 0.0:
+        extent = wp.sqrt(geom1.size[0] * geom1.size[0] + geom1.size[1] * geom1.size[1])
+        local = wp.transpose(geom2.rot) @ (-geom2.pos)
+        space = geom2.size - wp.abs(local)
+        for axis in range(3):
+          if space[axis] < 0.0 and space[(axis + 1) % 3] > extent and space[(axis + 2) % 3] > extent:
+            outward = wp.where(local[axis] > 0.0, geom2.rot[:, axis], -geom2.rot[:, axis])
+            plane = geom2.pos + outward * geom2.size[axis]
+            plane_d, plane_p, plane_n = plane_cylinder(outward, plane, geom1.pos, geom1.rot, geom1.size[0], geom1.size[1])
+'''
+    branch += '\n'.join('        '+line if line else '' for line in write.splitlines())+'\n            return\n'
+    path.write_text(code[:check]+branch+code[check:])
+    _verify(path,FLAT_HASH)
+
+
 STOP_HASHES = {
     'face':'2d3fde6140bfe5c3accf2c0496b2de87bdcdf6cd3979685e7a51be8c1e7086ad',
     'best':'9ea796182ec8a6f53583757fdeaee29e47d9c577ade9ea44e4605284a93cbeb3',
@@ -147,7 +187,9 @@ def _normals(stage):
         _verify(stage/file,digest)
 
 
-def build(dest: Path,*,coplanar=False,normals=False,stop=None):
+def build(dest: Path,*,coplanar=False,normals=False,stop=None,flat=False):
+    if flat and stop!='guarded':
+        raise ValueError('Flat-face variant requires --normals --stop guarded')
     if stop is not None and (not normals or stop not in STOP_HASHES):
         raise ValueError('An experimental EPA stopping rule requires --normals')
     if coplanar and normals:
@@ -172,6 +214,8 @@ def build(dest: Path,*,coplanar=False,normals=False,stop=None):
             _normals(stage)
             if stop is not None:
                 _stopping_rule(stage/FILE,stop)
+            if flat:
+                flat_face(stage/CONVEX)
         stage.rename(dest)
     print(f'PYTHONPATH={dest.resolve()}:.')
 
@@ -182,5 +226,6 @@ if __name__=='__main__':
     parser.add_argument('--coplanar',action='store_true',help='Also apply the narrow GJK change from PR #2176')
     parser.add_argument('--normals',action='store_true',help='Also backport PR #1846 contact normals')
     parser.add_argument('--stop',choices=tuple(STOP_HASHES),help='Experimental EPA termination variant')
+    parser.add_argument('--flat',action='store_true',help='Use analytic cylinder contact inside a box face')
     args = parser.parse_args()
-    build(args.dest,coplanar=args.coplanar,normals=args.normals,stop=args.stop)
+    build(args.dest,coplanar=args.coplanar,normals=args.normals,stop=args.stop,flat=args.flat)

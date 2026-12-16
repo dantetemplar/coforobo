@@ -292,6 +292,10 @@ class SplitStep:
         # Preserve the exact replay identity of historical stock 4.1 recordings.
         stock = 'c4d3227521bd3478949d72bd075dad1b8f58a1d048d3699324a866984c18fa58'
         extra = {} if digest==stock else {'collision_gjk_sha256':digest}
+        convex = import_module('mujoco_warp._src.collision_convex')
+        convex_hash = hashlib.sha256(Path(convex.__file__).read_bytes()).hexdigest()
+        if convex_hash!='b6709650a1149d9884d27caea38c9acbc0578b8279b6bb4e940acbd5eb5ea9a8':
+            extra['collision_convex_sha256'] = convex_hash
         return dict(engine='mjlab',device=str(self.sim.wp_device) if self.sim else device_name(),**extra,
                     mujoco=mj.__version__,mjlab=version('mjlab'),warp=version('warp-lang'),
                     mujoco_warp=version('mujoco-warp'),

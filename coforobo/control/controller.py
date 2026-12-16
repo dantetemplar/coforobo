@@ -1,6 +1,7 @@
 """Low-level controller isolated from the simulated world."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,7 @@ class Controller:
         self.servo = Servo(self.state.model, EARLY.cap_mm, observer=self.fusion)
         self.tau_ff = np.zeros(len(self.servo.kp))
         self.seat_support: SeatSupport | None = None
+        self.capture: Callable[[Packet,np.ndarray],None] | None = None
         self.history: list[tuple[Packet, np.ndarray, np.ndarray, float, float, float,
                                   np.ndarray, np.ndarray, np.ndarray]] = []
 
@@ -30,12 +32,17 @@ class Controller:
                               if self.seat_support is not None else 0.)
         command = self.servo.command(desired, speed, robot.qpos, robot.qvel, robot.qfrc_bias)
         self.tau_ff = self.servo.tau_ff.copy()
-        self.history.append((packet, robot.qpos[:7].copy(), self.state.wrench.copy(),
-                             self.fusion.estimate_N, self.fusion.extra_mm, self.servo.relief*1000,
-                             desired.copy(), speed.copy(), command.copy()))
+        if self.capture is not None:
+            self.capture(packet,desired)
+        else:
+            self.history.append((packet, robot.qpos[:7].copy(), self.state.wrench.copy(),
+                                 self.fusion.estimate_N, self.fusion.extra_mm, self.servo.relief*1000,
+                                 desired.copy(), speed.copy(), command.copy()))
         return command
 
     def save(self, path: Path | str) -> None:
+        if self.capture is not None:
+            raise ValueError('Controller data went to the external capture sink')
         if not self.history:
             return
         packets, base, wrench, net, extra, relief, desired, speed, commands = zip(*self.history)

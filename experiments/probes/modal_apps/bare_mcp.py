@@ -305,6 +305,27 @@ def run_batch(target: int = 100, max_clusters: int = 80, start_cid: int = 0,
     return summary
 
 
+@app.function(image=base,gpu='L4',cpu=2,memory=12288,timeout=2400,retries=0,max_containers=4,volumes=mounts)
+def coffee_wave(start: int,worlds: int):
+    """One fixed, disjoint range, no retries or deployment of a scheduled job."""
+    setup()
+    from experiments.probes.coffee300 import wave
+    volume.reload()
+    result = wave(Path('/data/coffee300-v1'),start,worlds)
+    volume.commit()
+    kernels.commit()
+    return result
+
+
+@app.local_entrypoint()
+def coffee300(start: int, waves: int=1, worlds: int=4):
+    """Bound the number of paid waves. Use an explicit verified flat-face overlay."""
+    if start<0 or waves<1 or not 1<=worlds<=8:
+        raise ValueError('Expected a nonnegative start, positive waves and 1..8 worlds')
+    for result in coffee_wave.starmap([(start+i*worlds,worlds) for i in range(waves)]):
+        print(json.dumps(result,allow_nan=False),flush=True)
+
+
 @app.local_entrypoint()
 def batch(start_cid: int = 0, target: int = 100, max_clusters: int = 80,
           seed_start: int = 17950000, workers: int = 1, worlds: int = 2,

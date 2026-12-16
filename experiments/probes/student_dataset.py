@@ -25,7 +25,8 @@ def discover(root: Path, name: str = '', limit: int = 0):
         result = json.loads(payload)
         if not result.get('diagnosis',{}).get('physical') or result.get('failure'):
             continue
-        for file in ('world.npz','packets.npz'):
+        files = ('render.npz','rows.parquet') if result.get('capture') else ('world.npz','packets.npz')
+        for file in files:
             if not (folder/file).is_file():
                 raise FileNotFoundError(folder/file)
         samples = int(result['samples'])
@@ -72,7 +73,7 @@ def validate(folder: Path, row, shared=False):
     return receipt,info
 
 
-def publish(root: Path, rows, shared=False):
+def publish(root: Path, rows, shared=False, *, splits=None):
     """Publish an immutable, ordered snapshot. Only the two global indices change."""
     import numpy as np
     import pyarrow as pa
@@ -88,7 +89,18 @@ def publish(root: Path, rows, shared=False):
         receipt,_ = validate(root/'episodes'/row['episode'],row,shared)
         manifest.append(dict(row,data_sha256=receipt['data_sha256']))
     payload = ''.join(json.dumps(r,sort_keys=True)+'\n' for r in manifest)
-    dest = root/'datasets'/hashlib.sha256(payload.encode()).hexdigest()[:20]
+    identity = payload
+    if splits:
+        start = 0
+        for key,span in splits.items():
+            a,b = map(int,span.split(':'))
+            if a!=start or not a<b<=len(rows) or not key:
+                raise ValueError('Non-contiguous episode split')
+            start = b
+        if start!=len(rows):
+            raise ValueError('Missing episodes from split')
+        identity += json.dumps(splits,sort_keys=True)
+    dest = root/'datasets'/hashlib.sha256(identity.encode()).hexdigest()[:20]
     report = dict(path=str(dest),episodes=len(rows),frames=sum(r['frames'] for r in rows))
     if dest.exists():
         if (dest/'meta/manifest.jsonl').read_text()!=payload or not (dest/'meta/info.json').is_file():
@@ -136,5 +148,10 @@ def publish(root: Path, rows, shared=False):
             writer.episodes += 1
         (stage/'meta/manifest.jsonl').write_text(payload)
         writer.finish()
+        if splits:
+            index = stage/'meta/info.json'
+            header = json.loads(index.read_text())
+            header['splits'] = splits
+            index.write_text(json.dumps(header,indent=2,allow_nan=False)+'\n')
         stage.rename(dest)
     return report

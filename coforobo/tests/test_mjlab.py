@@ -112,6 +112,42 @@ class MjlabStation(unittest.TestCase):
         cell.physics.begin(cell.model,cell.data)
         self.assertAlmostEqual(cell.physics.sim.wp_model.body_mass.numpy()[0,basket.id],basket.mass.item(),places=6)
 
+    @unittest.skipUnless(device_name().startswith('cuda'),'CUDA pinned teacher mirror')
+    def test_teacher_reads_same_solver_output(self):
+        from coforobo.batched_step import _Group
+
+        model,bed = self.domain.build()
+        goal = park(model)
+        cells = [BareCell(self.domain,model,deepcopy(bed),goal) for _ in range(2)]
+        group = _Group([model,model],teacher_io=True)
+        sim = group.sim
+        assert sim is not None
+        compact = group.teacher_io
+        assert compact is not None
+        reference = mj.MjData(model)
+        with group.wp.ScopedDevice(sim.wp_device):
+            for tick in range(10):
+                hosts = [cell.data for cell in cells]
+                hosts[1].xfrc_applied[model.body('basket').id,0] = tick*.1
+                compact.begin(hosts)
+                for i,d in enumerate(hosts):
+                    np.testing.assert_array_equal(d.sensordata,sim.wp_data.sensordata.numpy()[i])
+                    d.ctrl[:] = goal[cells[i].pos]
+                touch = compact.finish(group.models,hosts).copy()
+                for i,d in enumerate(hosts):
+                    group._read_finish(group.mw,group._export,model,reference,i)
+                    for key in ('qpos','qvel','qacc_warmstart','sensordata','xpos','xmat','geom_xpos',
+                                'site_xpos','ctrl','xfrc_applied','qfrc_applied'):
+                        np.testing.assert_array_equal(getattr(d,key),getattr(reference,key),err_msg=key)
+                    for key in ('geom','dim','pos','dist','frame','exclude','adhesion','friction'):
+                        np.testing.assert_array_equal(getattr(d.contact,key),getattr(reference.contact,key))
+                    for j in range(d.ncon):
+                        a,b = np.empty(6),np.empty(6)
+                        mj.mj_contactForce(model,d,j,a)
+                        mj.mj_contactForce(model,reference,j,b)
+                        np.testing.assert_array_equal(a,b)
+                np.testing.assert_allclose(touch,group.skin.projection.project().numpy().reshape(2,2,33),atol=1e-5)
+
     def test_cooperative_teacher_worlds(self):
         from coforobo_h2 import drives
 
@@ -147,7 +183,7 @@ class MjlabStation(unittest.TestCase):
 
     def test_batched_restore_and_collision_regroup(self):
         from coforobo.batched_step import run_lockstep
-        from experiments.probes.bare_dataset_stream import RunState, _capture, _restore
+        from coforobo.teacher.branch import RunState, _capture, _restore
 
         def branch(index,lane):
             model,bed = self.domain.build(fixed=True)
@@ -230,6 +266,39 @@ class MjlabStation(unittest.TestCase):
             self.assertFalse(seen[0][0].any() or seen[0][2].any())
             np.testing.assert_allclose(seen[0][1][0,:,7:].cpu().numpy(),bus.last_acc,atol=1e-6)
             np.testing.assert_array_equal(seen[1][0].cpu().numpy(),packet[:,0].cpu().numpy()[:,bus.tau])
+
+    def test_box_face_support(self):
+        """An interior cylinder, its separated control, and a box edge miss."""
+        import mujoco_warp as mw
+        import warp as wp
+
+        from coforobo.physics import check_capacity
+        if 'collision_convex_sha256' not in SplitStep().provenance():
+            self.skipTest('Optional analytic collision overlay')
+        m = mj.MjModel.from_xml_string('''<mujoco><worldbody>
+          <geom type="box" size=".17 .127 .002"/>
+          <body><freejoint/><geom type="cylinder" size=".0275 .000325" mass=".38"/></body>
+          </worldbody></mujoco>''')
+        poses = np.tile(m.qpos0,(4,1)).astype('f')
+        poses[:,2] = [.00231,.00234,.00231,.00231]
+        poses[2,0] = .21
+        poses[3,0] = .175
+        with wp.ScopedDevice(device_name()):
+            model = mw.put_model(m)
+            data = mw.make_data(m,nworld=4,nconmax=16,njmax=64)
+            data.qpos.assign(poses)
+            mw.fwd_kinematics(model,data)
+            mw.collision(model,data)
+            check_capacity(data)
+            n = int(data.nacon.numpy()[0])
+            c = data.contact
+            ids = c.worldid.numpy()[:n]
+            self.assertEqual(set(ids),{0,3})
+            mask = ids==0
+            np.testing.assert_allclose(c.dist.numpy()[:n][mask],-.000015,atol=2e-9)
+            signs = np.where(c.geom.numpy()[:n][mask,0]==0,1.,-1.)
+            np.testing.assert_allclose(c.frame.numpy()[:n][mask,0,2]*signs,1.)
+            self.assertLess(float(c.pos.numpy()[:n][ids==3,0].max()),.170001)
 
     def test_rail_contact_orientation(self):
         """Turn2 15672 (CUDA) and 15674 (CPU): tight depth, opposite normal."""

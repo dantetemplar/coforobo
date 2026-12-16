@@ -194,18 +194,27 @@ def export_episode(episode: Path, dest: Path,
         raise ValueError('Do not mix ground truth and disparity estimation')
     if dest.exists():
         raise FileExistsError(dest)
-    values, desired, meta = telemetry(episode)
-    info = meta['info']
-    domain = meta['domain']
-    with np.load(episode / 'world.npz') as world:
-        qpos = world['qpos']
-        fields = world['fields']
-        dose = world['dose']
-        clouds = particle_frames(world)
-    if len(qpos) != len(desired) or len(dose) != len(desired):
-        raise ValueError('World/packet length mismatch')
+    info = json.loads((episode/'result.json').read_text())
+    domain = info['domain']
+    prepared = info.get('capture')
+    if prepared:
+        if las2_run is not None or frame_limit is not None or prepared['schema']!='coforobo-prepared-v1':
+            raise ValueError('Prepared episodes require complete simulator RGB-D export')
+        if (_digest(episode/'render.npz')!=prepared['render_sha256']
+                or _digest(episode/'rows.parquet')!=prepared['rows_sha256']):
+            raise ValueError('Prepared episode checksum mismatch')
+        meta = dict(seed=info['seed'],lag=domain['lag_ms'],rgb_lag=domain['rgb_lag_ms'],noise=domain['noise'])
+        samples = info['samples']
+    else:
+        values,desired,meta = telemetry(episode)
+        samples = len(desired)
     # Never render an exposure that arrives after the final command.
-    ticks = list(range(0, len(qpos)-meta['rgb_lag'], FRAME_STRIDE))
+    ticks = list(range(0,samples-meta['rgb_lag'],FRAME_STRIDE))
+    with np.load(episode/('render.npz' if prepared else 'world.npz')) as world:
+        qpos,fields,dose = world['qpos'],world['fields'],world['dose']
+        clouds = particle_frames(world)
+    if len(qpos)!=(len(ticks) if prepared else samples) or len(dose)!=len(qpos) or len(fields)<len(ticks):
+        raise ValueError('World/packet length mismatch')
     if frame_limit is not None:
         ticks = ticks[:int(frame_limit)]
     if not ticks:
@@ -239,30 +248,16 @@ def export_episode(episode: Path, dest: Path,
 
     model, _ = BareStation.from_record(domain).build()
 
-    def render(eyes, j):
+    def scene(j):
         t = ticks[j]
-        height = fields[min(j, len(fields) - 1)]
-        fill = float(dose[t - 1]) if t else 0.
-        rng = np.random.default_rng([int(meta['seed']), 4242, t])
-        return eyes.pair(qpos[t], height, fill, t, meta['noise'], rng,
-                         None if clouds is None else clouds[j])
+        fill = float(dose[j]) if prepared else (float(dose[t-1]) if t else 0.)
+        return qpos[j if prepared else t],fields[j],fill,t
 
-    if las2_run is None:
-        eyes = s.Eyes(model,g)
-        try:
-            for j,t in enumerate(ticks):
-                left,right = render(eyes,j)
-                heights = fields[min(j,len(fields)-1)]
-                fill = float(dose[t-1]) if t else 0.
-                depths.append(eyes.simulator_depth_mm(qpos[t],heights,fill,t,None if clouds is None else clouds[j]))
-                # The writer encodes both crops directly, without intermediate JPEG loss.
-                rgb_chunks.append(np.hstack((left[:,g.margin:],right[:,g.margin:])))
-                frame_ticks.append(t)
-                if progress and (j==0 or (j+1)%50==0 or j+1==len(ticks)):
-                    print(f'{episode.name}: simulator depth {j+1}/{len(ticks)}',flush=True)
-        finally:
-            eyes.close()
-    else:
+    def render(eyes, j):
+        rng = np.random.default_rng([int(meta['seed']),4242,ticks[j]])
+        return eyes.pair(*scene(j),meta['noise'],rng,None if clouds is None else clouds[j])
+
+    if las2_run is not None:
         with stereo_batches(model, g, render, len(ticks), render_workers, batch_size) as batches:
             if batch_size == 1 and not shared:
                 for j, (left, right) in enumerate(batches):
@@ -276,13 +271,37 @@ def export_episode(episode: Path, dest: Path,
     dest.mkdir(parents=True, exist_ok=False)
     from coforobo.lerobot21 import DEPTH_ENCODING, Writer, checksum
     from coforobo.telemetry import privileged
-    with np.load(episode/'world.npz') as world:
-        labels = privileged(world,domain,min(len(rgb_chunks),len(range(meta['rgb_lag'],len(desired),100))))
+    if not prepared:
+        with np.load(episode/'world.npz') as world:
+            labels = privileged(world,domain,len(ticks))
     writer = Writer(dest)
     actuators = [model.actuator(i).name for i in range(model.nu)]
-    writer.add(values,desired,rgb_chunks,meta['lag'],meta['rgb_lag'],actuators,depth=np.stack(depths),depth_source=depth_source,labels=labels,
-               stereo_depth=las2_run is None,servo=True,
-               source=dict(episode=episode.name,seed=meta['seed'],result_sha256=_digest(episode/'result.json')))
+    source = dict(episode=episode.name,seed=meta['seed'],result_sha256=_digest(episode/'result.json'))
+    if las2_run is None:
+        eyes = s.Eyes(model,g)
+        try:
+            def exposure(j):
+                left,right = render(eyes,j)
+                mm = eyes.simulator_depth_mm(*scene(j),None if clouds is None else clouds[j])
+                if progress and (j==0 or (j+1)%50==0 or j+1==len(ticks)):
+                    print(f'{episode.name}: simulator depth {j+1}/{len(ticks)}',flush=True)
+                return np.hstack((left[:,g.margin:],right[:,g.margin:])),mm
+            if prepared:
+                import pyarrow.parquet as pq
+                if prepared['actuators']!=actuators:
+                    raise ValueError('Recorded actuator order changed')
+                table = pq.read_table(episode/'rows.parquet')
+                schema = prepared['features']
+                columns = {k:np.asarray(table[k].to_pylist(),dtype=v['dtype']) for k,v in schema.items()}
+                writer.add_prepared(columns,schema,samples,meta['lag'],meta['rgb_lag'],source,exposure)
+            else:
+                writer.add(values,desired,ticks,meta['lag'],meta['rgb_lag'],actuators,render_pair=exposure,
+                           depth_source=depth_source,labels=labels,stereo_depth=True,servo=True,source=source)
+        finally:
+            eyes.close()
+    else:
+        writer.add(values,desired,rgb_chunks,meta['lag'],meta['rgb_lag'],actuators,depth=np.stack(depths),
+                   depth_source=depth_source,labels=labels,servo=True,source=source)
     writer.finish()
     geometry = _clean(g.describe())
     from coforobo.perception.stereo_rgbd import sensor_backend
@@ -293,7 +312,7 @@ def export_episode(episode: Path, dest: Path,
         source_physics=info.get('physics',{'engine':'native'}),
         episode=episode.name,
         seed=int(meta['seed']),
-        samples=int(len(desired)),
+        samples=int(samples),
         frames=writer.frames,
         frame_stride=FRAME_STRIDE,
         rgb_lag_ms=int(meta['rgb_lag']),
@@ -318,7 +337,7 @@ def export_episode(episode: Path, dest: Path,
             params=_clean(info.get('params', {})),
             metrics=_clean(info.get('metrics', {})),
             branch=_clean(info.get('branch', {})),
-            samples=int(info.get('samples', len(desired))),
+            samples=int(info.get('samples',samples)),
             result_sha256=_digest(episode / 'result.json'),
         ),
         data_sha256=checksum(dest),

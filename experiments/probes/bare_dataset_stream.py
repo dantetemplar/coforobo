@@ -12,7 +12,7 @@ import json
 import os
 import time
 from concurrent.futures import FIRST_COMPLETED, wait
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -30,15 +30,10 @@ from coforobo.policy.pickup_bc import park
 from coforobo.scene.grind import CycleError
 from coforobo.teacher.bare_finish_teacher import Continuation
 from coforobo.teacher.bare_landing import filter_turn, plan
+from coforobo.teacher.branch import RunState, _capture, _restore
 from coforobo.teacher.core import distribute
 from coforobo.util import save
 from experiments.probes.bare_dataset import build_labels, clean
-
-
-@dataclass
-class RunState:
-    model: mj.MjModel
-    cell: BareCell
 
 
 def _setup(seed: int, prefix_params: dict[str, Any]):
@@ -59,52 +54,17 @@ def _setup(seed: int, prefix_params: dict[str, Any]):
     cell = BareCell(cfg, model, bed, initial)
     drives.sync_servo(model, cell.controller.servo)
     cell.controller.servo.enable_teacher_feedforward(kp, kd)
+    if prefix_params.get('seat_support_mm'):
+        from coforobo.control.seat_support import SeatSupport
+        cell.controller.seat_support = SeatSupport(prefix_params['seat_support_mm'],6.)
     return RunState(model,cell), cfg, knots, initial
-
-
-MODEL_ARRAYS = ("body_mass", "body_ipos", "body_inertia", "geom_contype", "geom_size",
-                "geom_rgba", "geom_pos", "geom_quat")
-
-
-def _clone_cell(frozen: BareCell) -> BareCell:
-    """A fresh independent branch cell sharing only the compiled MjModel."""
-    import copy
-    memo = {}
-    for item in (frozen, frozen.controller.state):
-        model = item.model
-        data = mj.MjData(model)
-        mj.mj_copyData(data, model, item.data)
-        memo[id(model)] = model
-        memo[id(item.data)] = data
-    result = copy.deepcopy(frozen, memo)
-    observer = result.controller.fusion
-    def read_touch():
-        if observer.packet is None:
-            raise RuntimeError('No latched tactile packet')
-        return observer.packet.touch
-    observer.read = read_touch
-    return result
-
-
-def _capture(run: RunState) -> dict[str, Any]:
-    model = run.model
-    return dict(
-        arrays={key: getattr(model, key).copy() for key in MODEL_ARRAYS},
-        cell=_clone_cell(run.cell),
-    )
-
-
-def _restore(run: RunState, snapshot: dict[str, Any]) -> None:
-    for key, value in snapshot["arrays"].items():
-        getattr(run.model, key)[:] = value
-    run.cell = _clone_cell(snapshot["cell"])
 
 
 def _step(cell: BareCell, goal: np.ndarray, command: np.ndarray) -> None:
     goal[cell.pos] = command
     problem = cell.step(goal)
-    if problem:
-        raise CycleError(problem)
+    if problem or cell.coffee_fault:
+        raise CycleError(str(problem or cell.coffee_fault))
 
 
 def _last(model: mj.MjModel, cell: BareCell) -> np.ndarray:
@@ -118,7 +78,12 @@ def _episode_metrics(cell: BareCell, diagnosis: dict[str, Any]) -> dict[str, Any
     fields = np.asarray(cell.fields)
     rot = Rotation.from_quat(q[:, [57, 58, 59, 56]])
     tilt = np.degrees(np.arccos(rot.as_matrix()[:, 2, 2].clip(-1., 1.)))
+    carried = np.flatnonzero(q[:,62]-q[0,62]>.090)
+    turn = int(carried[0])+100 if len(carried) else len(q)-1
+    support = np.array(cell.trace['base_n'])[max(0,turn-499):turn+1]
     return dict(
+        lift_support_min_N=float(support.min()),lift_support_mean_N=float(support.mean()),
+        lift_support_low_ms=int((support<=.5).sum()),lift_support_zero_ms=int((support==0.).sum()),
         physical=bool(diagnosis.get("physical")),
         samples=len(q),
         peak_N=float(diagnosis.get("peak_N", 0.)),
@@ -140,24 +105,27 @@ def _episode_metrics(cell: BareCell, diagnosis: dict[str, Any]) -> dict[str, Any
 
 
 def _save_episode(dest: Path, cell: BareCell, cfg: BareStation, params: dict[str, Any],
-                  branch: dict[str, Any], diagnosis: dict[str, Any], metrics: dict[str, Any]) -> dict[str, Any]:
+                  branch: dict[str, Any], diagnosis: dict[str, Any], metrics: dict[str, Any],
+                  *, prepared: bool=False) -> dict[str, Any]:
     n = len(cell.trace["ctrl"])
-    if len(cell.controller.history) != n:
-        raise RuntimeError(f"History mismatch {len(cell.controller.history)} != {n}")
-    nominal = np.stack([h[6] for h in cell.controller.history], axis=0)
-    if nominal.shape != (n, cell.model.nu):
-        raise RuntimeError(f"Bad nominal shape {nominal.shape}")
+    capture: Any = cell.controller.capture if prepared else cell.controller.history
+    if len(capture)!=n:
+        raise RuntimeError(f'History mismatch {len(capture)} != {n}')
     dest.mkdir(parents=True, exist_ok=False)
     world: dict[str, Any] = {k: np.asarray(v[:n]) for k, v in cell.trace.items()}
     fields = np.asarray(cell.fields)
     surface = cell.powder.surface()
-    with (dest / "world.npz").open("xb") as f:
-        np.savez_compressed(
-            f, **world, nominal=nominal, unscored_nominal=np.zeros((0, cell.model.nu), dtype=float),
-            end_qpos=cell.data.qpos, end_qvel=cell.data.qvel,
-            fields=fields, spill=cell.powder.lost, final_surface=surface, **cell.powder.particle_log(),
-        )
-    cell.controller.save(dest / "packets.npz")
+    if not prepared:
+        nominal = np.stack([h[6] for h in cell.controller.history],axis=0)
+        if nominal.shape!=(n,cell.model.nu):
+            raise RuntimeError(f'Bad nominal shape {nominal.shape}')
+        with (dest / "world.npz").open("xb") as f:
+            np.savez_compressed(
+                f, **world, nominal=nominal, unscored_nominal=np.zeros((0, cell.model.nu), dtype=float),
+                end_qpos=cell.data.qpos, end_qvel=cell.data.qvel,
+                fields=fields, spill=cell.powder.lost, final_surface=surface, **cell.powder.particle_log(),
+            )
+        cell.controller.save(dest / "packets.npz")
     tags = list(branch.get("tags", []))
     if metrics["tilt_end_deg"] > 1.5 or metrics["drift_mm"] > .15 or metrics["max_offset_mm"] > .38 or metrics["base_min_N"] < 1.5:
         tags.append("borderline_metrics")
@@ -181,6 +149,9 @@ def _save_episode(dest: Path, cell: BareCell, cfg: BareStation, params: dict[str
         metrics=clean(metrics),
         generated_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
     )
+    if prepared:
+        from experiments.probes.coffee300 import prepare
+        prepare(dest,info,world,fields,cell.powder.particle_log(),capture,cell.model)
     save(dest / "initial.json", info)
     save(dest / "result.json", clean({**info, "diagnosis": diagnosis}))
     save(dest / "meta.json", clean({"params": params, "branch": branch, "tags": tags, "metrics": metrics,
@@ -196,6 +167,9 @@ def run_cluster(task: dict[str, Any], lane=None) -> dict[str, Any]:
         run, cfg, knots, initial = _setup(seed, task["prefix"])
         if lane is not None:
             run.cell.physics = lane
+        if task.get('prepared'):
+            from experiments.probes.coffee300 import PacketTape
+            run.cell.controller.capture = PacketTape()
         model = run.model
         cell = run.cell
         lo, hi = model.actuator_ctrlrange.T
@@ -208,10 +182,12 @@ def run_cluster(task: dict[str, Any], lane=None) -> dict[str, Any]:
         if not cell.return_tick or cell.dose != 1.:
             return dict(status="prefix_failed", seed=seed, reason="Missing loaded return", seconds=round(time.time() - started, 1))
         prefix_tick = len(cell.trace["ctrl"])
-        snap_prefix = _capture(run)
+        snap_prefix = _capture(run) if len(task['landings'])>1 else None
         results = []
         for li, land_spec in enumerate(task["landings"]):
-            _restore(run, snap_prefix)
+            if li:
+                assert snap_prefix is not None
+                _restore(run, snap_prefix)
             cell = run.cell
             model = run.model
             landing_failure = None
@@ -300,7 +276,8 @@ def run_cluster(task: dict[str, Any], lane=None) -> dict[str, Any]:
                 else:
                     name = f"ep{int(task['cid']):04d}_s{seed}_l{li}_f{fi}"
                     dest = out_dir / name
-                    info = _save_episode(dest, cell, cfg, common, branch, diagnosis, metrics)
+                    info = _save_episode(dest,cell,cfg,common,branch,diagnosis,metrics,
+                                         prepared=task.get('prepared',False))
                     results.append(dict(status="ok", seed=seed, landing=li, finish=fi,
                                         dest=str(dest), metrics=metrics, tags=info["tags"],
                                         params=clean(common), seconds=round(time.time() - started, 1)))
@@ -314,11 +291,11 @@ def run_cluster(task: dict[str, Any], lane=None) -> dict[str, Any]:
                     seconds=round(time.time() - started, 1))
 
 
-def run_clusters(tasks):
+def run_clusters(tasks,*,teacher_io=False):
     """One controller per seed; one shared Warp solver per compatible group."""
     from coforobo.batched_step import run_lockstep
     return [dict(result,worlds_by_tick=widths,ticks=sum(widths.values()))
-            for result,widths in run_lockstep(run_cluster,tasks)]
+            for result,widths in run_lockstep(run_cluster,tasks,teacher_io=teacher_io)]
 
 
 def _worker(task: dict[str, Any]) -> dict[str, Any]:
