@@ -14,7 +14,7 @@ PROBE = out/contact_rl/v3_01/probe1
 
 .PHONY: help check lock lint typecheck h2-test wbc-test v3-test stereo-bench stereo-nets probe-data probe-train fisheye-preview
 help:
-	@echo "targets: lock lint typecheck check reference-test mcp-test lerobot21 lerobot21-depth h2-test wbc-test v3-test mjlab-install mjlab-test mjlab-check mjlab-parity mjlab41-check mjlab41-test mjlab41-parity mjlab41-record mjlab41-windows mjlab-continuous stereo-bench stereo-nets probe-data probe-train fisheye-preview replay-videos"
+	@echo "targets: lock lint typecheck check reference-test mcp-test lerobot21 lerobot21-depth modal-dataset modal-export h2-test wbc-test v3-test mjlab-install mjlab-test mjlab-check mjlab-parity mjlab41-check mjlab41-test mjlab41-parity mjlab41-record mjlab41-windows mjlab-continuous stereo-bench stereo-nets probe-data probe-train fisheye-preview replay-videos"
 
 # Replay only: simulator depth is never a policy input.
 DEMO ?= out/contact_rl/bare_01/turn2_official
@@ -94,6 +94,16 @@ LEROBOT_STEREO ?= out/lerobot/h2-coffee-av1-v21
 LEROBOT_DEPTH ?= out/lerobot/h2-coffee-rgbd-av1-v21
 lerobot21-depth:
 	$(PY) -m coforobo.scripts.sim_depth $(LEROBOT_STEREO) $(LEROBOT_DEPTH) --archive $(LEROBOT_INPUT)
+
+.PHONY: modal-dataset modal-export
+MODAL_TARGET ?= 1
+MODAL_CLUSTERS ?= 1
+modal-dataset:
+	PYTHONPATH=. $(MODAL) run experiments/probes/modal_apps/bare_mcp.py::batch --target $(MODAL_TARGET) --max-clusters $(MODAL_CLUSTERS)
+	$(MAKE) modal-export
+
+modal-export:
+	PYTHONPATH=. $(MODAL) run experiments/probes/modal_apps/bare_student.py --action export
 
 reference-test:
 	$(MAKE) v3-test PY="$(REFERENCE)"

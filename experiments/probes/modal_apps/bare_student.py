@@ -1,7 +1,7 @@
 """Export bare dataset episodes to causal student RGB-D observations on Modal L4.
 
-The exporter reads recorded trajectories from coforobo-bare:/bare_dataset_single_100,
-exports simulator optical Z at 10 Hz from the same exposure as the left RGB.
+Discover completed physical trajectories on the shared Volume. Render both RGB
+cameras and aligned simulator optical Z; publish one ordered LeRobot v2.1 root.
 The optional shared LAS2 comparison uses an isolated destination.
 """
 from __future__ import annotations
@@ -14,12 +14,11 @@ import modal
 
 from experiments.probes.modal_apps.las2 import load_las2
 from experiments.probes.modal_apps.warp_runtime import kernels, runtime, vision_runtime
+from experiments.probes.student_dataset import LAS_ROOT, OUT_ROOT, SOURCE_ROOT, discover, publish, validate
 
 app = modal.App('coforobo-bare-student')
 volume = modal.Volume.from_name('coforobo-bare', create_if_missing=True)
-SOURCE = '/data/bare_dataset_single_100/episodes'
-OUT_ROOT = '/data/bare_sim_depth_warp41_rgbd_av1'
-LAS_ROOT = '/data/bare_student_warp41_rgbd_av1'
+
 
 def assets(base):
     return (
@@ -184,7 +183,8 @@ def bench(gl: str = 'osmesa', batch: int = 1) -> dict:
                 las2_per_frame_s=las_s / batch, total_per_frame_s=render_s / 4 + 2 * las_s / batch)
 
 
-@app.function(image=image, gpu='L4', cpu=4, memory=16384, timeout=600, volumes={'/data': volume})
+@app.function(image=sim_image, gpu='L4', cpu=2, memory=8192, timeout=600,
+              volumes={'/data': volume,'/warp-cache':kernels}, retries=0)
 def smoke() -> dict:
     setup()
     import numpy as np
@@ -196,83 +196,91 @@ def smoke() -> dict:
     m, _ = cfg.build()
     eyes = s.Eyes(m, s.Geometry())
     q = m.qpos0.copy()
-    left, right = eyes.pair(q, np.zeros(812), 0., 0, cfg.noise, np.random.default_rng([cfg.seed, 1]))
-    eyes.close()
-    run = load_las2('H')
-    d = run(left, right)
-    return dict(stereo=list(left.shape), disparity=list(d.shape), finite=bool(np.isfinite(d).all()),
-                mean=float(d.mean()), has_static=Path('/data/bare_dataset_single_100/episodes').exists())
-
-
-def cached_episode(dest: Path, depth_source: str='simulator'):
-    if not (dest / 'meta/info.json').is_file() or not (dest / 'data/chunk-000/episode_000000.parquet').is_file():
-        return None
+    height = np.zeros(812)
     try:
-        info = json.loads((dest / 'info.json').read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
-        return None
-    depth_key = 'observation.images.depth_mm'
-    if not all((dest/'videos/chunk-000'/key/'episode_000000.mp4').is_file()
-               for key in ('observation.images.left',depth_key)):
-        return None
-    if (info.get('episode') == dest.name and info.get('data_sha256') and info.get('depth_source')==depth_source
-            and info.get('depth_encoding')=='av1-gray-log-mm-v1'
-            and info.get('format')=='lerobot-v2.1' and info.get('renderer')=='warp' and info.get('sensor')=='cuda'):
-        return info
-    return None
+        left,right = eyes.pair(q,height,0.,0,cfg.noise,np.random.default_rng([cfg.seed,1]))
+        mm = eyes.simulator_depth_mm(q,height,0.,0)
+        if left.shape!=right.shape or mm.dtype!=np.uint16 or mm.shape!=(448,608) or not mm.any():
+            raise ValueError('Invalid simulated exposure')
+        from tempfile import TemporaryDirectory
+
+        from coforobo.episode_video import Encoder
+        from coforobo.lerobot21 import DEPTH, FPS, pack_depth
+        with TemporaryDirectory() as tmp:
+            with Encoder(Path(tmp)/'depth.mp4',(*mm.shape,3),FPS,depth=True) as track:
+                track.append(pack_depth(mm))
+        return dict(stereo=list(left[:,eyes.g.margin:].shape),depth=list(mm.shape),key=DEPTH,
+                    valid=float(np.mean(mm>0)),has_static=(Path(SOURCE_ROOT)/'episodes').exists())
+    finally:
+        eyes.close()
 
 
-@app.function(image=sim_image, cpu=0.25, memory=1024, volumes={'/data': volume}, timeout=180)
-def inventory(names: list[str], out_root: str, shared: bool=False) -> dict:
-    """Resolve cache hits on CPU before scheduling any L4 containers."""
+@app.function(image=sim_image, cpu=0.5, memory=2048, volumes={'/data': volume}, timeout=600)
+def inventory(source_root: str, out_root: str, name: str, limit: int, shared: bool):
+    """Reject absent inputs and incompatible caches before scheduling L4s."""
     volume.reload()
-    root = Path(out_root) / 'episodes'
+    rows = discover(Path(source_root),name,limit)
     hits = {}
-    for name in names:
-        info = cached_episode(root / name,'las2-h' if shared else 'simulator')
-        if info is not None:
-            hits[name] = dict(episode=name, status='cached', frames=info['frames'], seconds=info['seconds'])
-        elif not (Path(SOURCE) / name / 'world.npz').is_file():
-            raise FileNotFoundError(f'Missing {SOURCE}/{name}/world.npz; check the Modal workspace')
-    return hits
+    for row in rows:
+        folder = Path(out_root)/'episodes'/row['episode']
+        if folder.exists():
+            info,_ = validate(folder,row,shared)
+            hits[folder.name] = dict(episode=folder.name,status='cached',frames=info['frames'],seconds=info['seconds'])
+    return rows,hits
 
 
-@app.function(image=sim_image, gpu='L4', cpu=2, memory=8192, timeout=600, max_containers=2,
-              volumes={'/data': volume,'/warp-cache':kernels})
-def export_one(name: str, out_root: str = OUT_ROOT) -> dict:
-    return _export(name, out_root, False)
+@app.function(image=sim_image, cpu=2, memory=4096, volumes={'/data': volume}, timeout=3600, max_containers=1)
+def assemble(out_root: str, rows: list[dict], shared: bool):
+    volume.reload()
+    report = publish(Path(out_root),rows,shared)
+    volume.commit()
+    return report
+
+
+@app.function(image=sim_image, gpu='L4', cpu=2, memory=8192, timeout=1200, max_containers=2,
+              volumes={'/data': volume,'/warp-cache':kernels}, retries=0)
+def export_one(row: dict, out_root: str, source_root: str) -> dict:
+    return _export(row,out_root,source_root,False)
 
 
 @app.function(image=image, gpu='L4', cpu=2, memory=8192, timeout=1200, max_containers=2,
-              volumes={'/data': volume,'/warp-cache':kernels})
-def export_shared(name: str, out_root: str = LAS_ROOT) -> dict:
-    return _export(name, out_root, True)
+              volumes={'/data': volume,'/warp-cache':kernels}, retries=0)
+def export_shared(row: dict, out_root: str, source_root: str) -> dict:
+    return _export(row,out_root,source_root,True)
 
 
-def _export(name, out_root, shared):
-    setup()
-    from experiments.probes.bare_student import export_episode
-    dest = Path(out_root) / 'episodes' / name
-    if dest.exists():
-        info = cached_episode(dest,'las2-h' if shared else 'simulator')
-        if info is not None:
-            return dict(status='cached', episode=name, info=info)
-        raise ValueError(f'Incompatible or incomplete cache; refusing to overwrite {dest}')
+def _export(row, out_root, source_root, shared):
+    from tempfile import TemporaryDirectory
+
     import cv2
     import torch
+
+    setup()
+    from experiments.probes.bare_student import export_episode
+    from experiments.probes.stereo_inference import shared_las2
+    volume.reload()
+    name = row['episode']
+    dest = Path(out_root)/'episodes'/name
+    if dest.exists():
+        info,_ = validate(dest,row,shared)
+        return dict(status='cached',episode=name,info=info)
     cv2.setNumThreads(1)
     torch.set_num_threads(1)
-    from experiments.probes.stereo_inference import shared_las2
     run = shared_las2() if shared else None
-    info = export_episode(Path(SOURCE) / name, dest, run, shared=shared, render_workers=1, batch_size=4)
+    dest.parent.mkdir(parents=True,exist_ok=True)
+    with TemporaryDirectory(dir=dest.parent) as tmp:
+        stage = Path(tmp)/name
+        export_episode(Path(source_root)/'episodes'/name,stage,run,shared=shared,render_workers=1,batch_size=4)
+        info,_ = validate(stage,row,shared)
+        stage.rename(dest)
     volume.commit()
-    return dict(status='ok', episode=name, info=info)
+    return dict(status='ok',episode=name,info=info)
 
 
 @app.local_entrypoint()
-def main(action: str = 'smoke', name: str = 'ep0000_s17950000_l0_f0',
+def main(action: str = 'smoke', name: str = '',
          out_root: str = OUT_ROOT, batch: int = 8, limit: int = 0, shared: bool = False,
-         summary: str = '') -> None:
+         summary: str = '', source_root: str = SOURCE_ROOT) -> None:
     if shared and out_root==OUT_ROOT:
         out_root = LAS_ROOT
     if not shared and out_root==LAS_ROOT:
@@ -290,33 +298,35 @@ def main(action: str = 'smoke', name: str = 'ep0000_s17950000_l0_f0',
     if action == 'bench':
         print(json.dumps(bench.remote(name or 'egl', batch), indent=2))
         return
-    export = export_shared if shared else export_one
-    if action == 'pilot':
-        result = export.remote(name, out_root)
-        Path(summary).parent.mkdir(parents=True, exist_ok=True)
-        Path(summary).write_text(json.dumps(result, indent=2, ensure_ascii=False) + chr(10))
-        print(json.dumps({k: v for k, v in result.items() if k != 'info'}, indent=2))
-        if 'info' in result:
-            print('frames', result['info'].get('frames'), 'samples', result['info'].get('samples'),
-                  'seconds', result['info'].get('seconds'))
-        return
-    rows = [json.loads(line) for line in Path('out/contact_rl/bare_dataset_single_100_meta/manifest.jsonl').read_text().splitlines() if line.strip()]
-    names = [row['episode'] for row in rows]
-    if limit > 0:
-        names = names[:limit]
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    if batch < 1:
-        raise ValueError('batch must be positive')
-    completed = inventory.remote(names, out_root, shared)
+    if action not in ('pilot','all','export','inventory','assemble') or batch<1 or limit<0:
+        raise ValueError('Expected pilot, all, export, inventory or assemble and a positive batch')
+    for value in (source_root,out_root):
+        if not Path(value).is_relative_to('/data') or '..' in Path(value).parts:
+            raise ValueError('Expected a directory on the /data Volume')
+    if Path(source_root)==Path(out_root):
+        raise ValueError('Keep physical archives separate from training datasets')
+    export = export_shared if shared else export_one
+    rows,completed = inventory.remote(source_root,out_root,name if action=='pilot' else '',
+                                      1 if action=='pilot' else limit,shared)
+    names = [row['episode'] for row in rows]
+    if action=='inventory':
+        print(json.dumps(dict(total=len(names),cached=len(completed),pending=len(names)-len(completed))))
+        return
+    if action=='assemble' and len(completed)!=len(rows):
+        raise ValueError('Missing episode shards; run --action export')
+    if (action=='pilot' or limit) and summary==f'out/contact_rl/{Path(out_root).name}_summary.json':
+        summary = f'out/contact_rl/{Path(out_root).name}_partial_summary.json'
     target = Path(summary)
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    def checkpoint():
+    def checkpoint(dataset=None):
         # Preserve manifest order even when the fastest episodes finish first.
         results = [completed[n] for n in names if n in completed]
         tmp = target.with_suffix('.tmp')
-        tmp.write_text(json.dumps(dict(done=len(results), total=len(names), results=results),
+        tmp.write_text(json.dumps(dict(done=len(results),total=len(names),results=results,source_root=source_root,
+                                       out_root=out_root,manifest=rows,dataset=dataset),
                                   indent=2, ensure_ascii=False) + chr(10))
         tmp.replace(target)
         return results
@@ -324,7 +334,8 @@ def main(action: str = 'smoke', name: str = 'ep0000_s17950000_l0_f0',
     results = checkpoint()
     print('cached', len(results), 'pending', len(names)-len(results), flush=True)
     with ThreadPoolExecutor(max_workers=min(batch, 8)) as pool:
-        calls = {pool.submit(export.remote, n, out_root): n for n in names if n not in completed}
+        calls = {pool.submit(export.remote,row,out_root,source_root):row['episode']
+                 for row in rows if row['episode'] not in completed}
         for call in as_completed(calls):
             n = calls[call]
             try:
@@ -336,4 +347,8 @@ def main(action: str = 'smoke', name: str = 'ep0000_s17950000_l0_f0',
             completed[n] = row
             print(json.dumps(row, ensure_ascii=False), flush=True)
             results = checkpoint()
-    print('DONE', len(results), 'errors', sum(1 for r in results if r['status'] == 'error'))
+    if any(r['status']=='error' for r in results):
+        raise RuntimeError(f'Incomplete export; see {target}. Rerun to resume.')
+    dataset = assemble.remote(out_root,rows,shared)
+    checkpoint(dataset)
+    print('Published',json.dumps(dataset),flush=True)

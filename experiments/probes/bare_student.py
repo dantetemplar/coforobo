@@ -3,7 +3,7 @@
 Student schema version bare-student-rgbd-1:
 - Per decision: 10 causal 100 Hz packets of 221 proprioceptive and tactile values.
 - 10 future targets in actuator order, flattened to 450 values; no 1 kHz sidecar.
-- 10 Hz rectified left fisheye RGB (AV1 CRF 30, 608x448) from h2-rgbd-1.
+- 10 Hz rectified stereo fisheye RGB (AV1 CRF 30, 608x448) from h2-rgbd-1.
 - 10 Hz simulator optical Z in millimetres (uint16, 0 = no hit, 448x608).
   Explicit disparity baselines are tagged separately.
 - Teacher-only fields from world.npz/packets.npz (qpos, qvel, fields, ctrl,
@@ -204,13 +204,14 @@ def export_episode(episode: Path, dest: Path,
         clouds = particle_frames(world)
     if len(qpos) != len(desired) or len(dose) != len(desired):
         raise ValueError('World/packet length mismatch')
-    ticks = list(range(0, len(qpos), FRAME_STRIDE))
+    # Never render an exposure that arrives after the final command.
+    ticks = list(range(0, len(qpos)-meta['rgb_lag'], FRAME_STRIDE))
     if frame_limit is not None:
         ticks = ticks[:int(frame_limit)]
     if not ticks:
         raise ValueError('No frames to export')
     g = s.Geometry()
-    rgb_chunks: list[bytes] = []
+    rgb_chunks: list[bytes | np.ndarray] = []
     depths: list[np.ndarray] = []
     frame_ticks: list[int] = []
     started = time.time()
@@ -250,11 +251,12 @@ def export_episode(episode: Path, dest: Path,
         eyes = s.Eyes(model,g)
         try:
             for j,t in enumerate(ticks):
-                left = render(eyes,j)[0]
+                left,right = render(eyes,j)
                 heights = fields[min(j,len(fields)-1)]
                 fill = float(dose[t-1]) if t else 0.
                 depths.append(eyes.simulator_depth_mm(qpos[t],heights,fill,t,None if clouds is None else clouds[j]))
-                rgb_chunks.append(_encode_rgb(left[:,g.margin:,:]))
+                # The writer encodes both crops directly, without intermediate JPEG loss.
+                rgb_chunks.append(np.hstack((left[:,g.margin:],right[:,g.margin:])))
                 frame_ticks.append(t)
                 if progress and (j==0 or (j+1)%50==0 or j+1==len(ticks)):
                     print(f'{episode.name}: simulator depth {j+1}/{len(ticks)}',flush=True)
@@ -279,6 +281,7 @@ def export_episode(episode: Path, dest: Path,
     writer = Writer(dest)
     actuators = [model.actuator(i).name for i in range(model.nu)]
     writer.add(values,desired,rgb_chunks,meta['lag'],meta['rgb_lag'],actuators,depth=np.stack(depths),depth_source=depth_source,labels=labels,
+               stereo_depth=las2_run is None,servo=True,
                source=dict(episode=episode.name,seed=meta['seed'],result_sha256=_digest(episode/'result.json')))
     writer.finish()
     geometry = _clean(g.describe())
@@ -291,7 +294,7 @@ def export_episode(episode: Path, dest: Path,
         episode=episode.name,
         seed=int(meta['seed']),
         samples=int(len(desired)),
-        frames=int(len(ticks)),
+        frames=writer.frames,
         frame_stride=FRAME_STRIDE,
         rgb_lag_ms=int(meta['rgb_lag']),
         lag_ms=int(meta['lag']),
@@ -335,8 +338,8 @@ class StudentEpisode:
         self.recording = None
         if (path/'meta/info.json').exists():
             record = self.recording = Recording(path,episode)
-            if not record.rgbd:
-                raise ValueError('Expected RGB-D, not stereo')
+            if not record.has_depth:
+                raise ValueError('Expected a depth observation')
             self.path = path
             self.decisions,self.lag,self.rgb_lag = record.decisions,record.lag,record.rgb_lag
             self.frame_tick = self.decisions-self.rgb_lag

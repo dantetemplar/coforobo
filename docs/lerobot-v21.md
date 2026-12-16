@@ -50,6 +50,37 @@ privileged labels, including legacy privileged videos (LeRobot 0.3.3 otherwise
 maps every video to a visual input). Both sample APIs expose depth in metres and
 a validity mask. Recording.depth_frame(i) returns reconstructed uint16 mm.
 
+## Modal: generation and publication
+
+```sh
+# Paid; bounded to one new cluster by default, not guaranteed to succeed.
+make modal-dataset MODAL_TARGET=1 MODAL_CLUSTERS=1
+# Reuse existing successful physics episodes without rerunning physics:
+make modal-export
+# CPU inventory only, no local manifest required:
+PYTHONPATH=. modal run experiments/probes/modal_apps/bare_student.py --action inventory
+# After publishing at least three independent seeds, freeze the student split:
+.venv/bin/python -m experiments.student.split
+```
+
+`coforobo-bare` stores physical archives under `/bare_warp41_single_100/episodes`
+on its Volume. A resumed run starts at `state.json:next_cid`. `coforobo-bare-student`
+discovers completed physical results on the same Volume, checks timestamps and
+receipts before scheduling L4 workers and stages each episode before renaming.
+These rectified cameras are **608×448** (not the older 544×448 archive). Both RGB
+views and simulator depth are AV1 observations; the extra `target.servo` field
+supports existing student training. No LAS2 inference is needed.
+
+`--action pilot` publishes the first eligible episode or a specific `--name`.
+`--action export` resumes missing shards and publishes only after all succeed.
+`--action assemble` reuses completed shards without GPU work. The CPU assembler
+checks hashes, remaps global indices and copies MP4s without transcoding. The
+immutable LeRobot root is printed as `dataset.path` in the local summary
+`out/contact_rl/bare_warp41_stereo_depth_av1_v21_summary.json`; strip `/data/`
+from that path when using `modal volume get coforobo-bare`. The `episodes/`
+sibling is a worker cache, not the combined dataset. A new split never replaces
+`split01.json` or an existing different `split_warp41.json`.
+
 ## Timing
 
 - Row `i` uses exposure tick `e = i*100` ms. Camera timestamps are `i/10` seconds,

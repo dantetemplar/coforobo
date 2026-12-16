@@ -10,6 +10,7 @@ import modal
 from experiments.probes.modal_apps.bare_student import setup
 from experiments.probes.modal_apps.expert import image as station_image
 from experiments.probes.modal_apps.warp_runtime import kernels, vision_runtime
+from experiments.probes.student_dataset import OUT_ROOT, SOURCE_ROOT
 from experiments.student.split import representatives
 
 app = modal.App('coforobo-visual-bc01')
@@ -18,10 +19,10 @@ weights = modal.Volume.from_name('coforobo-stereopatch')
 run = modal.Volume.from_name('coforobo-visual-warp41-rgbd-av1', create_if_missing=True)
 mounts: dict = {'/data':data, '/weights':weights, '/student':run, '/warp-cache':kernels}
 ROOT = Path('/student')
-SOURCE = Path('/data/bare_dataset_single_100/episodes')
-STUDENT = Path('/data/bare_sim_depth_warp41_rgbd_av1/episodes')
-OUT = Path('out/student01')
-SPLIT = Path(__file__).with_name('split01.json')
+SOURCE = Path(SOURCE_ROOT)/'episodes'
+STUDENT = Path(OUT_ROOT)/'episodes'
+OUT = Path('out/student_warp41')
+SPLIT = Path(__file__).with_name('split_warp41.json')
 EXPERT = 'out/expert/fit01/checkpoint_0024.pt'
 
 
@@ -31,7 +32,7 @@ def code(image):
 
 
 station_image = code(station_image)
-vision_base = vision_runtime().pip_install('transformers==5.27.1','defm==1.1.0').pip_install('pyarrow==19.0.1')
+vision_base = vision_runtime().pip_install('transformers==5.27.1','defm==1.1.0')
 
 
 def vision_image(base):
@@ -45,7 +46,9 @@ gpu = vision_image(vision_base)
 
 
 def groups():
-    path = SPLIT if modal.is_local() else Path('/app/experiments/student/split01.json')
+    path = SPLIT if modal.is_local() else Path('/app/experiments/student')/SPLIT.name
+    if not path.exists():
+        raise FileNotFoundError('Run python -m experiments.student.split after the Modal export')
     return json.loads(path.read_text())
 
 

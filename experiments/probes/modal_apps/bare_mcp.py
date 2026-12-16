@@ -10,7 +10,7 @@ Run a bounded dataset wave from local:
 The MCP endpoint is https://<app>--serve.modal.run/mcp (printed by modal deploy).
 Each serve container holds one BareLab session; tokens/episodes are stored in the
 coforobo-bare Volume under /data/live_warp41. Batch workers write full episodes under
-/data/bare_warp41_100/episodes on the same volume.
+/data/bare_warp41_single_100/episodes on the same volume.
 """
 from __future__ import annotations
 
@@ -21,10 +21,11 @@ from pathlib import Path
 import modal
 
 from experiments.probes.modal_apps.warp_runtime import kernels, runtime
+from experiments.probes.student_dataset import SOURCE_ROOT
 
 app = modal.App('coforobo-bare')
 volume = modal.Volume.from_name('coforobo-bare', create_if_missing=True)
-DATASET_DIR = '/data/bare_warp41_100'
+DATASET_DIR = SOURCE_ROOT
 
 mounts = {'/data': volume, '/warp-cache': kernels}
 base = (
@@ -169,7 +170,7 @@ def smoke() -> dict:
               volumes=mounts)
 def run_batch(target: int = 100, max_clusters: int = 80, start_cid: int = 0,
               seed_start: int = 17950000, workers: int = 1,
-              dataset_dir: str = '/data/bare_warp41_single_100') -> dict:
+              dataset_dir: str = SOURCE_ROOT) -> dict:
     """One Modal container, one CUDA owner: reuse the instance across clusters."""
     setup()
     import time
@@ -190,8 +191,15 @@ def run_batch(target: int = 100, max_clusters: int = 80, start_cid: int = 0,
                 ok += 1
         except Exception:
             pass
+    if target<1 or max_clusters<1 or start_cid<0:
+        raise ValueError('Expected positive target and cluster budget')
     cid = start_cid
-    stop = start_cid + max_clusters
+    if state_path.exists():
+        previous = json.loads(state_path.read_text())
+        if previous.get('seed_start',seed_start)!=seed_start:
+            raise ValueError('Use a new archive directory for a different seed range')
+        cid = max(cid,previous['next_cid'])
+    stop = cid + max_clusters
     rows = []
     pending = {}
     if workers != 1:
@@ -224,7 +232,7 @@ def run_batch(target: int = 100, max_clusters: int = 80, start_cid: int = 0,
                 rows.append(row)
                 with log_path.open('a') as f:
                     f.write(json.dumps(row, ensure_ascii=False) + chr(10))
-                state = dict(total_ok=ok, target=target, next_cid=cid, attempts=len(rows),
+                state = dict(total_ok=ok, target=target, next_cid=cid, seed_start=seed_start, attempts=len(rows),
                              workers=workers, one_container=True, updated=row['time'])
                 state_path.write_text(json.dumps(state, indent=2, ensure_ascii=False))
                 volume.commit()
@@ -244,7 +252,7 @@ def run_batch(target: int = 100, max_clusters: int = 80, start_cid: int = 0,
 @app.local_entrypoint()
 def batch(start_cid: int = 0, target: int = 100, max_clusters: int = 80,
           seed_start: int = 17950000, workers: int = 1,
-          dataset_dir: str = '/data/bare_warp41_single_100',
+          dataset_dir: str = SOURCE_ROOT,
           out: str = 'out/contact_rl/bare_warp41_100_modal_summary.json') -> None:
     """Run the whole batch in one Modal container with a reusable CUDA context."""
     summary = run_batch.remote(target=target, max_clusters=max_clusters, start_cid=start_cid,

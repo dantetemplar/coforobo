@@ -60,7 +60,12 @@ def _json(path, value):
 
 def _images(item):
     encoded,depth,stereo,depth_key = item
-    image = cv2.imdecode(np.frombuffer(encoded,np.uint8),cv2.IMREAD_COLOR)
+    if isinstance(encoded,np.ndarray) and encoded.ndim==3:
+        if encoded.dtype!=np.uint8 or encoded.shape[-1]!=3:
+            raise ValueError('Expected raw uint8 RGB exposure')
+        image = cv2.cvtColor(encoded,cv2.COLOR_RGB2BGR)
+    else:
+        image = cv2.imdecode(np.frombuffer(encoded,np.uint8),cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError('Corrupt camera exposure')
     if stereo:
@@ -313,7 +318,7 @@ class Writer:
             f.write(json.dumps(obj,allow_nan=False,separators=(',',':'))+'\n')
 
     def add(self,values,desired,images,lag,rgb_lag,actuators,*,depth=None,source=None,
-            stereo_depth=False,depth_source=None,labels=None):
+            stereo_depth=False,depth_source=None,labels=None,servo=False):
         depth_key = DEPTH
         depth_encoding = None
         if depth is not None:
@@ -339,7 +344,7 @@ class Writer:
         # A partial export may have fewer images than the full recorded telemetry.
         sensors = np.column_stack([telemetry[k] for k in CHANNELS])
         columns,features = decision_data(sensors,telemetry['desired'],ticks,lag,ep,self.frames,actuators,
-                                        servo=depth is not None and not stereo_depth,labels=labels)
+                                        servo=servo or (depth is not None and not stereo_depth),labels=labels)
         path = data_path(self.root,ep)
         path.parent.mkdir(exist_ok=True,parents=True)
         if path.exists():
