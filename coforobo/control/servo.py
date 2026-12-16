@@ -25,6 +25,7 @@ class Servo:
         self.lead_s: float = descent_lead_ms * .001
         self.last_height: float | None = None
         self.lead = 0.
+        self.preload = 0.
         self.yaw_damping = yaw_damping
         self.waist = model.actuator('waist_yaw_joint').id
         self.model = model
@@ -120,7 +121,7 @@ class Servo:
                 error = np.empty(6)
                 error[:3] = ref.xpos[body] - sensed.xpos[body]
                 if body == self.arms[0][1]:
-                    error[2] += self.relief - self.lead
+                    error[2] += self.relief - self.lead - self.preload
                 mj.mju_subQuat(error[3:], ref.xquat[body], sensed.xquat[body])
                 error[3:] = .06 * sensed.xmat[body].reshape(3, 3) @ error[3:]
                 corrected[arm] += jac.T @ np.linalg.solve(jac @ jac.T + self.damping, error)

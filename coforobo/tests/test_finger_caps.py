@@ -53,7 +53,7 @@ class FingerCaps(unittest.TestCase):
 
     def test_model_invariants(self):
         original,_ = BareStation.draw(17875002).build()
-        candidate,_ = replace(CapStation.draw(17875002),radius_mm=2.,capsules=False).build()
+        candidate,_ = replace(CapStation.draw(17875002),radius_mm=2.,capsules=False,digits=tuple(NORMALS)).build()
         for key in ('body_mass','body_inertia','body_ipos','body_iquat','qpos0','dof_M0',
                     'dof_invweight0','actuator_gainprm','actuator_biasprm','actuator_ctrlrange'):
             np.testing.assert_array_equal(getattr(candidate,key),getattr(original,key),err_msg=key)

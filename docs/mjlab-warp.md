@@ -159,9 +159,57 @@ pinned export optimization; the capsule job used device tactile projection.
 See out/mjlab/continuous_mjlab_gpu{_both,_cap2_capsules}.json. No full cycle
 has been validated on Warp. Do not mix these samples with accepted native runs.
 
+## Tactile seating probe (development trajectories only)
+
+The archived feedforward controller remains in the loop. Optional SeatSupport
+reads only latched pressure, right index joint position and the nominal left arm
+goal. A sustained isolated right index press with a loaded left grasp arms it.
+When the left middle-minus-index pressure balance falls, the existing IK servo
+lowers its wrist target at up to 4 µm/tick. The correction decays when the goal
+moves or the grasp/pointing condition clears. This does not set a body pose,
+add an external wrench, change the target force threshold or use the judge.
+
+
+From the repository root:
+
+```sh
+# Continuous from reset; stop at full dose. NOT a complete physical cycle.
+make mjlab-continuous CASE=2 OPTIONS="--pad-radius 2 --capsules --preload-mm 0.4 --balance-n 4 --fast-release --dose-only"
+# Third pad and earlier intervention. Omit --dose-only to run to the end or first failure.
+make mjlab-continuous CASE=3 OPTIONS="--pad-radius 2 --capsules --middle --preload-mm 0.6 --balance-n 6 --dose-only"
+```
+
+During a hold the default uses a slower release (~500 ms), while --fast-release
+restores the original symmetric ~83 ms filter. Both disengage normally on
+withdrawal. The JSON under out/mjlab/ separates prefix and cycle results. A successful dose
+probe does not override the full referee's incomplete/physical=false result.
+All tests here use the historical columns material, not hybrid-2. On GTX 1650:
+
+- Turn2, two patched fingers, no preload: lost fork support at tick 17,378
+  (0 N; grip 13.81 / 7.65 / 6.65 N; tilt 0.23°). With 0.4 mm limit and 4 N
+  balance setpoint: peak correction 0.244 mm, full 3,500-tick dose, minimum fork
+  load 0.776 N, maximum tilt 0.291°, loaded return. Grasp then failed on the mat
+  at tick 35,769; all three fingers had positive clearance (~104–132 µm).
+- Turn3 with two patches lost middle contact at tick 8,166 (native distance
+  −14.45 µm on the same transforms). --middle adds inscribed spheres to the
+  remaining distal hull. With all three patches and 0.4 mm / 4 N, the interrupt
+  shifted to tick 15,962: fork 0.215 N while the button was still pressed.
+- Both trajectories, three pads, 0.55 mm / 6 N with --fast-release: turn2
+  interrupted at 87.37% dose (fork 0.079 N), while turn3 completed dosing
+  (minimum fork 2.083 N) and loaded return but the tamper hit rim_9 on step
+  46,736. Always compare step counts, not rounded floating-point simulator time.
+- Same profile for both cases: --pad-radius 2 --capsules --middle --preload-mm 0.6
+  --balance-n 6 with slow release. One continuous reset-to-dose run per case
+  completed 3,500 dose ticks, stopping at 19,104 and 19,112. Minimum fork load
+  1.768 / 2.147 N; minimum finger load 3.425 / 3.494 N; peak correction 0.461 /
+  0.456 mm. These were dose-only runs; neither is evidence of full-cycle success.
+  The final sample loaded only the first rail in each run, so stability under
+  disturbances remains unverified.
+
 ## Experimental finger contact patches
 
-Only the left thumb and index distal contact hulls are modified, not the visible
+By default the pad experiment modifies only the left thumb and index distal
+contact hulls; --middle adds the middle finger. It does not change the visible
 mesh, body mass, inertia, fingertip friction, contact dimensionality, handle or
 controller. `coforobo/scene/finger_caps.py` clips a 60 µm cap from each affected
 convex segment and adds inscribed balls. The second variant connects neighboring

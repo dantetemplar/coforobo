@@ -1,4 +1,4 @@
-"""Experimental inscribed colliders for two distal Dex3 pads. Not an archive default."""
+"""Experimental inscribed colliders for distal Dex3 pads. Not an archive default."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -10,8 +10,9 @@ from scipy.spatial import ConvexHull
 
 from coforobo.scene.tool_geometry import contact_options, pieces
 
-# Body-local normals of the two small contact regions on the left glove.
-NORMALS = {'thumb_2': (.994665, -.102568, .01104), 'index_1': (.527357, -.842194, -.11226)}
+# Body-local normals of the small contact regions on the left glove.
+NORMALS = {'thumb_2': (.994665, -.102568, .01104), 'index_1': (.527357, -.842194, -.11226),
+           'middle_1': (.428, -.899, .091)}
 CUT = .000060
 
 

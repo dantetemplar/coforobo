@@ -27,7 +27,7 @@ ROOT = Path('out/contact_rl/bare_01')
 OUT = Path('out/mjlab/windows')
 
 
-def source(case, radius_mm=0., thumb_only=False, capsules=False):
+def source(case, radius_mm=0., thumb_only=False, capsules=False, middle=False):
     start, end = ROOT/f'turn{case}_official', ROOT/f'finish{case}y65'
     info = json.loads((start/'initial.json').read_text())
     link = json.loads((end/'source.json').read_text())
@@ -35,12 +35,12 @@ def source(case, radius_mm=0., thumb_only=False, capsules=False):
         raise ValueError('Expected matching official feed-forward source and continuation')
     with np.load(start/'world.npz') as a, np.load(end/'world.npz') as b:
         commands, poses, controls = [np.concatenate((a[k],b[k])) for k in ('nominal','qpos','ctrl')]
-    c,goal = build_source(info,radius_mm,thumb_only,capsules)
+    c,goal = build_source(info,radius_mm,thumb_only,capsules,middle)
     return c,goal,commands,poses,controls,info
 
 
-def build_source(info,radius_mm,thumb_only,capsules):
-    cfg = station(info['domain'],radius_mm,thumb_only,capsules)
+def build_source(info,radius_mm,thumb_only,capsules, middle=False):
+    cfg = station(info['domain'],radius_mm,thumb_only,capsules,middle)
     if cfg.pulse or cfg.coffee!='columns':
         raise ValueError('Fixture requires the archived unperturbed column material')
     model, bed = cfg.build()
@@ -55,16 +55,50 @@ def build_source(info,radius_mm,thumb_only,capsules):
     return c,goal
 
 
-def continuous(case, radius_mm, thumb_only, capsules):
-    c,goal,commands,_,_,_ = source(case,radius_mm,thumb_only,capsules)
-    return run_feedback(c,goal,commands,case,radius_mm,thumb_only,capsules)
+def continuous(case, radius_mm, thumb_only, capsules, preload_mm=0., middle=False, dose_only=False, balance_n=6.,
+               slow_release=True):
+    c,goal,commands,_,_,_ = source(case,radius_mm,thumb_only,capsules,middle)
+    return run_feedback(c,goal,commands,case,radius_mm,thumb_only,capsules,preload_mm,middle,dose_only,
+                        balance_n,slow_release)
 
 
-def run_feedback(c,goal,commands,case,radius_mm,thumb_only,capsules):
+def dose_metrics(c):
+    """Offline judge diagnostics only. Never provide these fields to the controller."""
+    dose = np.asarray(c.trace['dose'])
+    ids = np.flatnonzero(dose>0.)
+    if not len(ids):
+        return None
+    end = int(ids[-1])
+    if dose[end]>=1.:
+        end = int(np.flatnonzero(dose>=1.)[0])
+    span = slice(int(ids[0]),end+1)
+    target = c.data.site('dose_target').xpos
+    xyz = np.asarray(c.trace['basket_xyz'])[span]
+    dist = 1000*np.linalg.norm(xyz-target,axis=1)
+    q = np.asarray(c.trace['qpos'])[span]
+    j = int(c.model.joint('portafilter').qposadr[0])
+    quat = q[:,j+3:j+7]
+    cosine = 1.-2.*np.sum(quat[:,1:3]**2,axis=1)/np.sum(quat**2,axis=1)
+    tilt = np.rad2deg(np.arccos(cosine.clip(-1.,1.)))
+    fork = np.asarray(c.trace['fork_n'])[span]
+    grip = np.asarray(c.trace['grip_n'])[span]
+    return dict(first_tick=int(ids[0])+1,last_tick=end+1,final_fraction=float(dose[end]),
+                last_fork_pads_n=np.asarray(c.trace['fork_pads_n'][end]).tolist(),
+                min_fork_n=float(fork.min()),last_fork_n=float(fork[-1]),
+                min_grip_n=grip.min(0).tolist(),last_grip_n=grip[-1].tolist(),
+                max_distance_mm=float(dist.max()),last_distance_mm=float(dist[-1]),
+                max_tilt_deg=float(tilt.max()),last_tilt_deg=float(tilt[-1]))
+
+
+def run_feedback(c,goal,commands,case,radius_mm,thumb_only,capsules,preload_mm=0., middle=False,
+                 dose_only=False, balance_n=6., slow_release=True):
     from time import monotonic
 
     from coforobo.audit.bare_score import evaluate
     from coforobo.scene.grind import CycleError
+    if preload_mm:
+        from coforobo.control.seat_support import SeatSupport
+        c.controller.seat_support = SeatSupport(preload_mm,balance_n,slow_release=slow_release)
     c.physics = SplitStep()
     started = monotonic()
     failure = None
@@ -74,13 +108,22 @@ def run_feedback(c,goal,commands,case,radius_mm,thumb_only,capsules):
             failure = c.step(goal)
         except CycleError as exc:
             failure = str(exc)
-        if failure:
+        if failure or (dose_only and c.dose==1.):
             break
         if t%1000==0:
             print('continuous',t,round(monotonic()-started,2),flush=True)
     failed_contacts = contact_diagnostics(c) if failure=='Lost grasp or dropped tool' else []
+    # Keep the lead-up to a drop: the contact set on the final tick alone
+    # cannot distinguish gradual unloading from a previous impact.
+    tail = {k:np.asarray(c.trace[k][-10:]).tolist() for k in ('grip_n','base_n','fork_n','pad_n','basket_xyz')}
+    tail['max_joint_speed'] = [float(abs(v[c.vel]).max()) for v in c.trace['qvel'][-10:]]
     return dict(case=case,radius_mm=radius_mm,thumb_only=thumb_only,capsules=capsules,engine=c.physics.name,
-                failed_contacts=failed_contacts,physics=c.physics.provenance(),
+                failed_contacts=failed_contacts,physics=c.physics.provenance(),failure_tail=tail if failure else None,
+                dose_diagnostics=dose_metrics(c),preload_mm=preload_mm,middle=middle,balance_n=balance_n if preload_mm else None,
+                scope='dose' if dose_only else 'cycle',dose_complete=bool(c.dose==1. and not c.coffee_fault),
+                slow_release=slow_release if preload_mm else None,
+                return_tick=c.return_tick,
+                peak_preload_mm=1000*c.controller.seat_support.peak if preload_mm else 0.,
                 seconds=monotonic()-started,
                 ticks=t+1,total=len(commands),stop=failure,dose=c.dose,returned=bool(c.returned),
                 report=evaluate(c,failure))
@@ -157,15 +200,17 @@ def contact_diagnostics(c):
     return rows
 
 
-def station(domain, radius_mm, thumb_only, capsules):
+def station(domain, radius_mm, thumb_only, capsules, middle=False):
     if not radius_mm:
         return BareStation.from_record(domain)
     digits = ('thumb_2',) if thumb_only else ('thumb_2','index_1')
+    if middle:
+        digits += ('middle_1',)
     return replace(CapStation.from_record(domain),radius_mm=radius_mm,digits=digits,capsules=capsules)
 
 
-def replay(snap, engine, radius_mm=0., thumb_only=False, capsules=False):
-    cfg = station(json.loads(str(snap['domain'])),radius_mm,thumb_only,capsules)
+def replay(snap, engine, radius_mm=0., thumb_only=False, capsules=False, middle=False):
+    cfg = station(json.loads(str(snap['domain'])),radius_mm,thumb_only,capsules,middle)
     m,bed = cfg.build()
     drives.apply(m)
     goal = snap['qpos'].copy()
@@ -206,7 +251,7 @@ def replay(snap, engine, radius_mm=0., thumb_only=False, capsules=False):
     return {k:np.stack(v) for k,v in rows.items()},failure,contact_diagnostics(c) if failure else []
 
 
-def compare_window(snap, radius_mm=0., thumb_only=False, capsules=False):
+def compare_window(snap, radius_mm=0., thumb_only=False, capsules=False, middle=False):
     # Reject a bad restore before attributing any differences to the new engine.
     ref, failure, _ = replay(snap,'native')
     if failure:
@@ -216,14 +261,14 @@ def compare_window(snap, radius_mm=0., thumb_only=False, capsules=False):
     candidate = None
     if radius_mm:
         archive = ref
-        ref, issue, _ = replay(snap,'native',radius_mm,thumb_only,capsules)
+        ref, issue, _ = replay(snap,'native',radius_mm,thumb_only,capsules,middle)
         n_ref = len(ref['ctrl'])
-        candidate = dict(radius_mm=radius_mm,thumb_only=thumb_only,capsules=capsules,native_failure=issue,native_steps=n_ref,
+        candidate = dict(radius_mm=radius_mm,thumb_only=thumb_only,capsules=capsules,middle=middle,native_failure=issue,native_steps=n_ref,
                          grip_mae_n=float(np.abs(ref['grip']-archive['grip'][:n_ref]).mean()),
                          basket_mm=float(np.linalg.norm(ref['next_q'][:,53:56]-archive['next_q'][:n_ref,53:56],axis=1).max()*1000))
         if issue:
             return dict(start=int(snap['tick']),steps=0,passed=False,failure='native: '+issue,candidate=candidate)
-    actual, failure, contacts = replay(snap,'mjlab',radius_mm,thumb_only,capsules)
+    actual, failure, contacts = replay(snap,'mjlab',radius_mm,thumb_only,capsules,middle)
     n = len(actual['ctrl'])
     for k in ('ctrl','ff'):
         # The device stores float32; require identical commands at device precision.
@@ -258,11 +303,26 @@ def main():
     mode.add_argument('--continuous',action='store_true')
     parser.add_argument('--case',type=int,choices=(2,3),default=2)
     parser.add_argument('--pad-radius',type=float,default=0.)
+    parser.add_argument('--dose-only',action='store_true',help='Stop at first full dose, not a cycle acceptance test')
+    parser.add_argument('--preload-mm',type=float,default=0.)
+    parser.add_argument('--fast-release',action='store_true',help='Use the initial symmetric filter for comparison')
+    parser.add_argument('--balance-n',type=float,default=6.,help='Middle minus index load target, 4 to 6 N')
+    parser.add_argument('--middle',action='store_true')
     parser.add_argument('--thumb-only',action='store_true')
     parser.add_argument('--capsules',action='store_true')
     parser.add_argument('--phases',nargs='+',choices=WINDOWS,default=list(WINDOWS))
     parser.add_argument('--output',type=Path)
     args = parser.parse_args()
+    if args.fast_release and not args.preload_mm:
+        parser.error('--fast-release requires --preload-mm')
+    if args.balance_n!=6. and (not args.preload_mm or not 4.<=args.balance_n<=6.):
+        parser.error('Specify --preload-mm and a balance setpoint in [4, 6] N')
+    if args.dose_only and not args.continuous:
+        parser.error('--dose-only requires --continuous')
+    if args.preload_mm and (not args.continuous or not 0<args.preload_mm<=.6):
+        parser.error('Wrist preload requires --continuous and a bound in (0, 0.6] mm')
+    if args.middle and (not args.pad_radius or args.thumb_only):
+        parser.error('--middle requires pads on both thumb and index')
     if (args.capsules or args.thumb_only) and not args.pad_radius:
         parser.error('Specify --pad-radius for an experimental pad shape')
     if args.record:
@@ -277,23 +337,32 @@ def main():
             suffix += '_capsules'
         if args.thumb_only:
             suffix += '_thumb'
+        if args.middle:
+            suffix += '_middle'
+        if args.preload_mm:
+            suffix += f'_preload{args.preload_mm:g}_balance{args.balance_n:g}'
+            if args.fast_release:
+                suffix += '_fast'
         if args.case!=2:
             suffix += f'_turn{args.case}'
         device = 'cpu' if args.continuous and backend()=='native' else device_name().replace(':','')
         args.output = OUT.parent/f'windows41_{device}{suffix}.json'
     if args.continuous:
-        path = args.output.with_name('continuous_'+backend()+'_'+args.output.name)
-        report = continuous(args.case,args.pad_radius,args.thumb_only,args.capsules)
+        prefix = 'dose_' if args.dose_only else 'continuous_'
+        path = args.output.with_name(prefix+backend()+'_'+args.output.name)
+        report = continuous(args.case,args.pad_radius,args.thumb_only,args.capsules,args.preload_mm,
+                            args.middle,args.dose_only,args.balance_n,not args.fast_release)
         path.parent.mkdir(exist_ok=True,parents=True)
         path.write_text(json.dumps(report,indent=2,allow_nan=False))
         print(report,flush=True)
-        if not report['report']['physical']:
+        passed = report['dose_complete'] and not report['stop'] if args.dose_only else report['report']['physical']
+        if not passed:
             raise SystemExit(1)
         return
     report = {}
     for name in args.phases:
         with np.load(folder/(name+'.npz')) as file:
-            report[name] = compare_window(dict(file),args.pad_radius,args.thumb_only,args.capsules)
+            report[name] = compare_window(dict(file),args.pad_radius,args.thumb_only,args.capsules,args.middle)
         print(name,report[name],flush=True)
         args.output.parent.mkdir(exist_ok=True,parents=True)
         args.output.write_text(json.dumps(report,indent=2,allow_nan=False))

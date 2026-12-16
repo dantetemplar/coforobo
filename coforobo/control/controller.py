@@ -9,6 +9,7 @@ from coforobo.control.estimator import StandingH2
 from coforobo.control.fusion import WEIGHTS, Fusion
 from coforobo.control.policy import EARLY
 from coforobo.control.proprio import Packet
+from coforobo.control.seat_support import SeatSupport
 from coforobo.control.servo import Servo
 
 
@@ -18,12 +19,15 @@ class Controller:
         self.fusion = Fusion(weights, enabled=enabled)
         self.servo = Servo(self.state.model, EARLY.cap_mm, observer=self.fusion)
         self.tau_ff = np.zeros(len(self.servo.kp))
+        self.seat_support: SeatSupport | None = None
         self.history: list[tuple[Packet, np.ndarray, np.ndarray, float, float, float,
                                   np.ndarray, np.ndarray, np.ndarray]] = []
 
     def command(self, packet: Packet, desired: np.ndarray, speed: np.ndarray) -> np.ndarray:
         robot = self.state.update(packet)
         self.fusion.observe(packet, self.state.wrench)
+        self.servo.preload = (self.seat_support.update(packet,desired[self.servo.arms[0][0]])
+                              if self.seat_support is not None else 0.)
         command = self.servo.command(desired, speed, robot.qpos, robot.qvel, robot.qfrc_bias)
         self.tau_ff = self.servo.tau_ff.copy()
         self.history.append((packet, robot.qpos[:7].copy(), self.state.wrench.copy(),

@@ -74,7 +74,7 @@ wbc-test:
 	$(WBC) -m unittest discover -s wbc/tests -q
 
 v3-test:
-	$(PY) -m unittest -q coforobo.tests.test_fisheye coforobo.tests.test_drives coforobo.tests.test_press_cell coforobo.tests.test_tool_geometry coforobo.tests.test_finger_caps coforobo.tests.test_bare coforobo.tests.test_cell coforobo.tests.test_cell_data coforobo.tests.test_press coforobo.tests.test_tamp coforobo.tests.test_held_press coforobo.tests.test_structure coforobo.tests.test_video coforobo.tests.test_granules
+	$(PY) -m unittest -q coforobo.tests.test_fisheye coforobo.tests.test_drives coforobo.tests.test_press_cell coforobo.tests.test_tool_geometry coforobo.tests.test_finger_caps coforobo.tests.test_seat_support coforobo.tests.test_bare coforobo.tests.test_cell coforobo.tests.test_cell_data coforobo.tests.test_press coforobo.tests.test_tamp coforobo.tests.test_held_press coforobo.tests.test_structure coforobo.tests.test_video coforobo.tests.test_granules
 	ruff check --no-cache h2/src h2/tests wbc/src coforobo experiments
 
 check: lock h2-test wbc-test v3-test

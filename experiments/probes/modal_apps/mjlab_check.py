@@ -50,7 +50,7 @@ def setup(deterministic):
 
 @app.function(image=image,gpu='L4',cpu=2,memory=16384,timeout=1200,max_containers=1,
               volumes={'/warp-cache':kernels})
-def windows(files,deterministic,suite,pad_radius,capsules):
+def windows(files,deterministic,suite,pad_radius,capsules,middle):
     import io
 
     import numpy as np
@@ -70,7 +70,7 @@ def windows(files,deterministic,suite,pad_radius,capsules):
         with np.load(io.BytesIO(blob)) as archive:
             if int(archive['tick'])!=WINDOWS[name] or len(archive['ctrl'])!=LENGTH:
                 raise ValueError(f'Wrong window: {name}')
-            row = compare_window(dict(archive),pad_radius,capsules=capsules)
+            row = compare_window(dict(archive),pad_radius,capsules=capsules,middle=middle)
         print('Completed',key,row['steps'],row['failure'],flush=True)
         kernels.commit()
         yield key, row
@@ -78,7 +78,7 @@ def windows(files,deterministic,suite,pad_radius,capsules):
 
 @app.function(image=image,gpu='L4',cpu=2,memory=16384,timeout=1200,max_containers=1,
               volumes={'/warp-cache':kernels})
-def feedback(inputs,deterministic,pad_radius,capsules):
+def feedback(inputs,deterministic,pad_radius,capsules,preload_mm,middle,dose_only,balance_n,fast_release):
     setup(deterministic)
     import io
 
@@ -89,15 +89,27 @@ def feedback(inputs,deterministic,pad_radius,capsules):
         with np.load(io.BytesIO(blob)) as archive:
             info = json.loads(str(archive['info']))
             commands = archive['commands']
-        c,goal = build_source(info,pad_radius,False,capsules)
-        result = run_feedback(c,goal,commands,number,pad_radius,False,capsules)
+        c,goal = build_source(info,pad_radius,False,capsules,middle)
+        result = run_feedback(c,goal,commands,number,pad_radius,False,capsules,preload_mm,middle,dose_only,
+                              balance_n,not fast_release)
         kernels.commit()
         yield str(number),result
 
 
 @app.local_entrypoint()
 def main(worlds: str='16,32,64,128,256',ticks: int=100,output: str='',action: str='batch',
-         deterministic: bool=False,pad_radius: float=0.,case: int=2,capsules: bool=False):
+         deterministic: bool=False,pad_radius: float=0.,case: int=2,capsules: bool=False,preload_mm: float=0.,
+         middle: bool=False,dose_only: bool=False,balance_n: float=6.,fast_release: bool=False):
+    if fast_release and not preload_mm:
+        raise ValueError('Fast release requires preload')
+    if dose_only and action!='continuous':
+        raise ValueError('Dose probe requires continuous replay')
+    if balance_n!=6. and (not preload_mm or not 4.<=balance_n<=6.):
+        raise ValueError('Specify preload and a tactile balance setpoint in [4, 6] N')
+    if middle and (not pad_radius or action=='batch'):
+        raise ValueError('Middle pad requires a radius and a replay')
+    if preload_mm and (action!='continuous' or not 0<preload_mm<=.6):
+        raise ValueError('Preload is only for continuous replay; bound in (0, 0.6] mm')
     suffix = '_det' if deterministic else ''
     if action in ('windows','suite','continuous'):
         if case not in (0,2,3) or (pad_radius and not .25<=pad_radius<=2.5) or (capsules and not pad_radius):
@@ -106,6 +118,12 @@ def main(worlds: str='16,32,64,128,256',ticks: int=100,output: str='',action: st
             suffix += f'_cap{pad_radius:g}'
         if capsules:
             suffix += '_capsules'
+        if middle:
+            suffix += '_middle'
+        if preload_mm:
+            suffix += f'_preload{preload_mm:g}_balance{balance_n:g}'
+            if fast_release:
+                suffix += '_fast'
         if case!=2:
             suffix += f'_turn{case}' if case else '_both'
         if action=='continuous':
@@ -117,14 +135,17 @@ def main(worlds: str='16,32,64,128,256',ticks: int=100,output: str='',action: st
                     '_,_,commands,_,_,info = source(int(sys.argv[1])); '
                     'np.savez_compressed(sys.stdout.buffer,commands=commands,info=json.dumps(info))',str(number)])
                 inputs.append((number,blob))
-            target = Path(output or f'out/mjlab/continuous_mjlab_gpu{suffix}.json')
+            prefix = 'dose' if dose_only else 'continuous'
+            target = Path(output or f'out/mjlab/{prefix}_mjlab_gpu{suffix}.json')
             target.parent.mkdir(parents=True,exist_ok=True)
             report = {}
-            for name,row in feedback.remote_gen(inputs,deterministic,pad_radius,capsules):
+            for name,row in feedback.remote_gen(inputs,deterministic,pad_radius,capsules,preload_mm,middle,
+                                                dose_only,balance_n,fast_release):
                 report[name] = row
                 target.write_text(json.dumps(report,indent=2,allow_nan=False))
                 print(name,row,flush=True)
-            if not all(row['report']['physical'] for row in report.values()):
+            if not all((row['dose_complete'] and not row['stop']) if dose_only else row['report']['physical']
+                       for row in report.values()):
                 raise SystemExit('Continuous physics gate failed; see '+str(target))
             return
         data = {}
@@ -138,7 +159,7 @@ def main(worlds: str='16,32,64,128,256',ticks: int=100,output: str='',action: st
         report = {}
         target = Path(output or f'out/mjlab/{action}41_gpu{suffix}.json')
         target.parent.mkdir(parents=True,exist_ok=True)
-        for name,row in windows.remote_gen(data,deterministic,action=='suite',pad_radius,capsules):
+        for name,row in windows.remote_gen(data,deterministic,action=='suite',pad_radius,capsules,middle):
             report[name] = row
             target.write_text(json.dumps(report,indent=2,allow_nan=False))
             print(name,row,flush=True)
