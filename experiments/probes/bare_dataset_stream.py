@@ -12,7 +12,7 @@ import json
 import os
 import time
 from concurrent.futures import FIRST_COMPLETED, wait
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +27,7 @@ from coforobo.env.bare import VERSION, BareCell, BareStation
 from coforobo.env.press_cell import Station
 from coforobo.physics import simulation_pool
 from coforobo.policy.pickup_bc import park
+from coforobo.scene.grind import CycleError
 from coforobo.teacher.bare_finish_teacher import Continuation
 from coforobo.teacher.bare_landing import filter_turn, plan
 from coforobo.teacher.core import distribute
@@ -34,8 +35,10 @@ from coforobo.util import save
 from experiments.probes.bare_dataset import build_labels, clean
 
 
+@dataclass
 class RunState:
-    pass
+    model: mj.MjModel
+    cell: BareCell
 
 
 def _setup(seed: int, prefix_params: dict[str, Any]):
@@ -56,15 +59,7 @@ def _setup(seed: int, prefix_params: dict[str, Any]):
     cell = BareCell(cfg, model, bed, initial)
     drives.sync_servo(model, cell.controller.servo)
     cell.controller.servo.enable_teacher_feedforward(kp, kd)
-    run = RunState()
-    run.model, run.bed, run.cell = model, bed, cell
-    run.robot = cell.controller.state.model
-    run.robot_q = initial[:52].copy()
-    run.tick = 0
-    run.actions = []
-    run.nominal = []
-    run.failure = None
-    return run, cfg, knots, initial
+    return RunState(model,cell), cfg, knots, initial
 
 
 MODEL_ARRAYS = ("body_mass", "body_ipos", "body_inertia", "geom_contype", "geom_size",
@@ -83,7 +78,11 @@ def _clone_cell(frozen: BareCell) -> BareCell:
         memo[id(item.data)] = data
     result = copy.deepcopy(frozen, memo)
     observer = result.controller.fusion
-    observer.read = lambda: observer.packet.touch
+    def read_touch():
+        if observer.packet is None:
+            raise RuntimeError('No latched tactile packet')
+        return observer.packet.touch
+    observer.read = read_touch
     return result
 
 
@@ -92,25 +91,20 @@ def _capture(run: RunState) -> dict[str, Any]:
     return dict(
         arrays={key: getattr(model, key).copy() for key in MODEL_ARRAYS},
         cell=_clone_cell(run.cell),
-        tick=len(run.cell.trace["ctrl"]),
     )
 
 
 def _restore(run: RunState, snapshot: dict[str, Any]) -> None:
     for key, value in snapshot["arrays"].items():
         getattr(run.model, key)[:] = value
-    cell = _clone_cell(snapshot["cell"])
-    run.cell = cell
-    run.bed = cell.powder
-    run.robot = cell.controller.state.model
-    run.tick = snapshot["tick"]
+    run.cell = _clone_cell(snapshot["cell"])
 
 
 def _step(cell: BareCell, goal: np.ndarray, command: np.ndarray) -> None:
     goal[cell.pos] = command
     problem = cell.step(goal)
     if problem:
-        raise RuntimeError(problem)
+        raise CycleError(problem)
 
 
 def _last(model: mj.MjModel, cell: BareCell) -> np.ndarray:
@@ -154,7 +148,7 @@ def _save_episode(dest: Path, cell: BareCell, cfg: BareStation, params: dict[str
     if nominal.shape != (n, cell.model.nu):
         raise RuntimeError(f"Bad nominal shape {nominal.shape}")
     dest.mkdir(parents=True, exist_ok=False)
-    world = {k: np.asarray(v[:n]) for k, v in cell.trace.items()}
+    world: dict[str, Any] = {k: np.asarray(v[:n]) for k, v in cell.trace.items()}
     fields = np.asarray(cell.fields)
     surface = cell.powder.surface()
     with (dest / "world.npz").open("xb") as f:
@@ -194,12 +188,14 @@ def _save_episode(dest: Path, cell: BareCell, cfg: BareStation, params: dict[str
     return info
 
 
-def run_cluster(task: dict[str, Any]) -> dict[str, Any]:
+def run_cluster(task: dict[str, Any], lane=None) -> dict[str, Any]:
     seed = int(task["seed"])
     out_dir = Path(task["out_dir"])
     started = time.time()
     try:
         run, cfg, knots, initial = _setup(seed, task["prefix"])
+        if lane is not None:
+            run.cell.physics = lane
         model = run.model
         cell = run.cell
         lo, hi = model.actuator_ctrlrange.T
@@ -258,6 +254,7 @@ def run_cluster(task: dict[str, Any]) -> dict[str, Any]:
             snap_land = _capture(run) if len(finishes) > 1 else None
             for fi, finish_spec in enumerate(finishes):
                 if fi:
+                    assert snap_land is not None
                     _restore(run, snap_land)
                     cell = run.cell
                     model = run.model
@@ -309,9 +306,19 @@ def run_cluster(task: dict[str, Any]) -> dict[str, Any]:
                                         params=clean(common), seconds=round(time.time() - started, 1)))
         return dict(status="cluster_done", seed=seed, cid=task["cid"], results=results,
                     seconds=round(time.time() - started, 1))
+    except CycleError as exc:
+        return dict(status='prefix_failed',seed=seed,cid=task['cid'],reason=str(exc),
+                    seconds=round(time.time()-started,1))
     except Exception as exc:
         return dict(status="cluster_error", seed=seed, cid=task.get("cid"), error=repr(exc),
                     seconds=round(time.time() - started, 1))
+
+
+def run_clusters(tasks):
+    """One controller per seed; one shared Warp solver per compatible group."""
+    from coforobo.batched_step import run_lockstep
+    return [dict(result,worlds_by_tick=widths,ticks=sum(widths.values()))
+            for result,widths in run_lockstep(run_cluster,tasks)]
 
 
 def _worker(task: dict[str, Any]) -> dict[str, Any]:
@@ -338,6 +345,7 @@ def make_cluster(cid: int, seed_start: int, out_dir: Path) -> dict[str, Any]:
         prefix.setdefault("tags", []).append("grasp_candidate")
 
     def safe_land(is_borderline: bool = False, recovery: bool = False) -> dict[str, Any]:
+        p: dict[str, Any]
         if is_borderline:
             p = dict(
                 radius_mm=round(float(rng.uniform(1.2, 2.05)), 3),
@@ -429,7 +437,7 @@ def main() -> None:
             for fut in done:
                 task = pending.pop(fut)
                 try:
-                    result = fut.result()
+                    result: dict[str, Any] = fut.result()
                 except Exception as exc:
                     result = dict(status="crash", cid=task["cid"], seed=task["seed"], error=repr(exc))
                 attempts += 1

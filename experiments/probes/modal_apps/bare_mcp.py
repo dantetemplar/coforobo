@@ -27,10 +27,21 @@ app = modal.App('coforobo-bare')
 volume = modal.Volume.from_name('coforobo-bare', create_if_missing=True)
 DATASET_DIR = SOURCE_ROOT
 
+# Resources and backend selection are bound together at deployment, never
+# inferred from torch.cuda.is_available() inside a running session.
+def resources(variable):
+    device = os.environ.get(variable,'cuda:0')
+    if device not in ('cpu','cuda:0'):
+        raise ValueError(f'{variable} must be cpu or cuda:0')
+    gl = 'osmesa' if device=='cpu' else 'egl'
+    return dict(gpu=None if device=='cpu' else 'L4',env={
+        'COFOROBO_SIM':'mjlab','COFOROBO_DEVICE':device,'MUJOCO_GL':gl,'PYOPENGL_PLATFORM':gl})
+
+
 mounts = {'/data': volume, '/warp-cache': kernels}
 base = (
     runtime.apt_install('bubblewrap', 'util-linux')
-    .pip_install('pillow', 'mcp>=1.20,<2')
+    .pip_install('pillow', 'mcp>=1.20,<2', 'greenlet==3.2.4')
     .env({'PYOPENGL_PLATFORM':'egl','MKL_NUM_THREADS':'1'})
     .add_local_dir('coforobo', '/app/coforobo', ignore=['**/__pycache__/**'])
     .add_local_dir('h2/src', '/app/h2/src', ignore=['**/__pycache__/**'])
@@ -106,8 +117,8 @@ def debug_server() -> dict:
     return result
 
 
-@app.function(image=base, gpu='L4', cpu=2, memory=12288, timeout=3600, max_containers=1,
-              volumes=mounts)
+@app.function(image=base, cpu=2, memory=12288, timeout=3600, max_containers=1,
+              volumes=mounts, **resources('COFOROBO_MCP_DEVICE'))
 @modal.asgi_app()
 def serve():
     setup()
@@ -166,19 +177,73 @@ def smoke() -> dict:
                 has_bwrap=bool(__import__('shutil').which('bwrap')))
 
 
-@app.function(image=base, gpu='L4', cpu=2, memory=12288, timeout=7200, max_containers=1,
-              volumes=mounts)
+def _benchmark(device: str, seed: int, worlds: int):
+    """One landing and finish per seed; never publish profiling trajectories."""
+    import tempfile
+    import time
+    if not 1<=worlds<=4:
+        raise ValueError('Expected 1..4 worlds')
+    os.environ['COFOROBO_DEVICE'] = device
+    if device=='cpu':
+        os.environ.update(MUJOCO_GL='osmesa',PYOPENGL_PLATFORM='osmesa')
+    setup()
+    start = time.monotonic()
+    from coforobo.physics import SplitStep
+    from experiments.probes.bare_dataset_stream import make_cluster, run_clusters
+    with tempfile.TemporaryDirectory() as tmp:
+        tasks = [make_cluster(i,seed,Path(tmp)) for i in range(worlds)]
+        for task in tasks:
+            task['landings'] = task['landings'][:1]
+            task['landings'][0]['finishes'] = task['landings'][0]['finishes'][:1]
+        results = run_clusters(tasks)
+        seconds = time.monotonic()-start
+        ticks = sum(r['ticks'] for r in results)
+        accepted = sum(r['status']=='ok' for result in results for r in result.get('results',[]))
+        return dict(physics=SplitStep().provenance(),worlds=worlds,seed=seed,seconds=seconds,
+                    ticks=ticks,steps_per_s=ticks/seconds,accepted=accepted,results=results)
+
+
+@app.function(image=base, cpu=2, memory=8192, timeout=2400, retries=0, volumes=mounts)
+def bench_cpu(seed: int):
+    return _benchmark('cpu',seed,1)
+
+
+@app.function(image=base, gpu='L4', cpu=2, memory=8192, timeout=2400, retries=0, volumes=mounts)
+def bench_cuda(seed: int, worlds: int):
+    return _benchmark('cuda:0',seed,worlds)
+
+
+@app.local_entrypoint()
+def compare(seed: int=17950000, worlds: int=2, out: str='out/mjlab/bare_modal_ab.json'):
+    """Matched CPU and GPU closed-loop attempts; optionally add a multi-seed GPU wave."""
+    if not 1<=worlds<=4:
+        raise ValueError('Expected 1..4 worlds')
+    calls = [bench_cpu.spawn(seed),bench_cuda.spawn(seed,1)]
+    if worlds>1:
+        calls.append(bench_cuda.spawn(seed,worlds))
+    reports = [call.get() for call in calls]
+    path = Path(out)
+    path.parent.mkdir(parents=True,exist_ok=True)
+    path.write_text(json.dumps(reports,indent=2))
+    for r in reports:
+        print(json.dumps({k:v for k,v in r.items() if k!='results'}))
+    if any(not row['ticks'] or row['status']=='cluster_error' for r in reports for row in r['results']):
+        raise RuntimeError(f'Incomplete benchmark; check {out}')
+
+
+@app.function(image=base, cpu=2, memory=12288, timeout=7200, max_containers=1, retries=0,
+              volumes=mounts, **resources('COFOROBO_BATCH_DEVICE'))
 def run_batch(target: int = 100, max_clusters: int = 80, start_cid: int = 0,
-              seed_start: int = 17950000, workers: int = 1,
+              seed_start: int = 17950000, workers: int = 1, worlds: int = 2,
               dataset_dir: str = SOURCE_ROOT) -> dict:
-    """One Modal container, one CUDA owner: reuse the instance across clusters."""
+    """One Modal container, one Warp owner, several physical seeds per wave."""
     setup()
     import time
-    from concurrent.futures import FIRST_COMPLETED, wait
 
-    from coforobo.physics import simulation_pool
-    from experiments.probes.bare_dataset_stream import make_cluster, run_cluster
+    from coforobo.physics import SplitStep
+    from experiments.probes.bare_dataset_stream import make_cluster, run_clusters
 
+    physics = SplitStep().provenance()
     root = Path(dataset_dir)
     ep = root / 'episodes'
     ep.mkdir(parents=True, exist_ok=True)
@@ -186,11 +251,11 @@ def run_batch(target: int = 100, max_clusters: int = 80, start_cid: int = 0,
     state_path = root / 'state.json'
     ok = 0
     for result_file in ep.glob('*/result.json'):
-        try:
-            if json.loads(result_file.read_text()).get('diagnosis', {}).get('physical'):
-                ok += 1
-        except Exception:
-            pass
+        saved = json.loads(result_file.read_text())
+        if any(saved.get('physics',{}).get(k)!=v for k,v in physics.items()):
+            raise ValueError(f'Incompatible solver or device in {result_file}')
+        if saved.get('diagnosis',{}).get('physical') and not saved.get('failure'):
+            ok += 1
     if target<1 or max_clusters<1 or start_cid<0:
         raise ValueError('Expected positive target and cluster budget')
     cid = start_cid
@@ -198,51 +263,42 @@ def run_batch(target: int = 100, max_clusters: int = 80, start_cid: int = 0,
         previous = json.loads(state_path.read_text())
         if previous.get('seed_start',seed_start)!=seed_start:
             raise ValueError('Use a new archive directory for a different seed range')
+        if previous.get('physics',physics)!=physics:
+            raise ValueError('Use a new archive directory when changing the physics device or version')
         cid = max(cid,previous['next_cid'])
     stop = cid + max_clusters
     rows = []
-    pending = {}
-    if workers != 1:
-        raise ValueError('One worker per CUDA container')
-
-    def submit(pool, c):
-        task = make_cluster(c, seed_start, ep)
-        pending[pool.submit(run_cluster, task)] = task
-
-    with simulation_pool(workers) as pool:
-        while len(pending) < workers and cid < stop and ok < target:
-            submit(pool, cid)
-            cid += 1
-        while pending:
-            done, _ = wait(pending, return_when=FIRST_COMPLETED)
-            for fut in done:
-                task = pending.pop(fut)
-                try:
-                    result = fut.result()
-                except Exception as exc:
-                    result = {'status': 'crash', 'cid': task['cid'], 'seed': task['seed'], 'error': repr(exc)}
-                items = result.get('results', [result])
-                new_ok = sum(1 for r in items if r.get('status') == 'ok')
-                ok += new_ok
-                row = dict(time=time.strftime('%Y-%m-%dT%H:%M:%S'), cid=task['cid'], seed=task['seed'],
-                           status=result.get('status'), new_ok=new_ok, total_ok=ok,
-                           details=[{k: v for k, v in r.items()
-                                     if k in ('status', 'reason', 'error', 'seed', 'landing', 'finish', 'tags')}
-                                    for r in items])
-                rows.append(row)
-                with log_path.open('a') as f:
-                    f.write(json.dumps(row, ensure_ascii=False) + chr(10))
-                state = dict(total_ok=ok, target=target, next_cid=cid, seed_start=seed_start, attempts=len(rows),
-                             workers=workers, one_container=True, updated=row['time'])
-                state_path.write_text(json.dumps(state, indent=2, ensure_ascii=False))
-                volume.commit()
-                print(json.dumps(row, ensure_ascii=False)[:600], flush=True)
-            while len(pending) < workers and cid < stop and ok < target:
-                submit(pool, cid)
-                cid += 1
+    if workers!=1 or not 1<=worlds<=4:
+        raise ValueError('One Warp owner, 1..4 independent worlds per wave')
+    while cid<stop and ok<target:
+        count = min(worlds,stop-cid,target-ok)
+        tasks = [make_cluster(c,seed_start,ep) for c in range(cid,cid+count)]
+        started = time.monotonic()
+        results = run_clusters(tasks)
+        seconds = time.monotonic()-started
+        for task,result in zip(tasks,results,strict=True):
+            items = result.get('results',[result])
+            new_ok = sum(r.get('status')=='ok' for r in items)
+            ok += new_ok
+            row = dict(time=time.strftime('%Y-%m-%dT%H:%M:%S'),cid=task['cid'],seed=task['seed'],
+                       status=result['status'],new_ok=new_ok,total_ok=ok,wave_seconds=seconds,
+                       ticks=result['ticks'],worlds_by_tick=result['worlds_by_tick'],
+                       details=[{k:v for k,v in r.items() if k in
+                                 ('status','reason','error','seed','landing','finish','tags')} for r in items])
+            rows.append(row)
+            with log_path.open('a') as f:
+                f.write(json.dumps(row,ensure_ascii=False)+'\n')
+            print(json.dumps(row,ensure_ascii=False)[:600],flush=True)
+        cid += count
+        state = dict(total_ok=ok,target=target,next_cid=cid,seed_start=seed_start,attempts=len(rows),
+                     workers=workers,worlds=worlds,physics=physics,one_container=True,updated=rows[-1]['time'])
+        state_path.write_text(json.dumps(state,indent=2))
+        volume.commit()
+        if any(result['status']=='cluster_error' for result in results):
+            raise RuntimeError('Teacher error; check run_log.jsonl before retrying')
     summary = dict(total_ok=ok, target=target, next_cid=cid, attempts=len(rows),
                    one_container=True, dataset_dir=dataset_dir,
-                   workers=workers, rows=rows)
+                   workers=workers, worlds=worlds, physics=physics, rows=rows)
     root.mkdir(parents=True, exist_ok=True)
     (root / 'summary.json').write_text(json.dumps(summary, indent=2, ensure_ascii=False))
     volume.commit()
@@ -251,12 +307,12 @@ def run_batch(target: int = 100, max_clusters: int = 80, start_cid: int = 0,
 
 @app.local_entrypoint()
 def batch(start_cid: int = 0, target: int = 100, max_clusters: int = 80,
-          seed_start: int = 17950000, workers: int = 1,
+          seed_start: int = 17950000, workers: int = 1, worlds: int = 2,
           dataset_dir: str = SOURCE_ROOT,
           out: str = 'out/contact_rl/bare_warp41_100_modal_summary.json') -> None:
-    """Run the whole batch in one Modal container with a reusable CUDA context."""
+    """Run one bounded series of multi-world waves with a single Warp owner."""
     summary = run_batch.remote(target=target, max_clusters=max_clusters, start_cid=start_cid,
-                               seed_start=seed_start, workers=workers, dataset_dir=dataset_dir)
+                               seed_start=seed_start, workers=workers, worlds=worlds, dataset_dir=dataset_dir)
     dest = Path(out)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(summary, indent=2, ensure_ascii=False))

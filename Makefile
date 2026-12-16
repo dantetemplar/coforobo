@@ -98,8 +98,9 @@ lerobot21-depth:
 .PHONY: modal-dataset modal-export
 MODAL_TARGET ?= 1
 MODAL_CLUSTERS ?= 1
+MODAL_WORLDS ?= 2
 modal-dataset:
-	PYTHONPATH=. $(MODAL) run experiments/probes/modal_apps/bare_mcp.py::batch --target $(MODAL_TARGET) --max-clusters $(MODAL_CLUSTERS)
+	PYTHONPATH=. $(MODAL) run experiments/probes/modal_apps/bare_mcp.py::batch --target $(MODAL_TARGET) --max-clusters $(MODAL_CLUSTERS) --worlds $(MODAL_WORLDS)
 	$(MAKE) modal-export
 
 modal-export:

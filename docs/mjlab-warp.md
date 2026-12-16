@@ -102,6 +102,59 @@ contact forces or changes to geometry or tolerances were used to pass on 4.1.
   and movie cameras still use OpenGL. See [LeRobot v2.1](lerobot-v21.md) for
   the data format; raw physical audit records remain separate.
 
+## Bare teacher: Warp CPU vs CUDA and lockstep generation
+
+The Modal app remains `coforobo-bare`. All the following modes use mjlab and
+MuJoCo Warp 4.1. Device selection is explicit. No failure retries on another
+backend, automatic native fallback, or change in contact thresholds.
+
+```sh
+# Paid: CPU x1, L4 x1 and L4 x2. Use --worlds 1 for just the first two.
+PYTHONPATH=. modal run experiments/probes/modal_apps/bare_mcp.py::compare --worlds 2
+# Paid: two independent seeds, one GPU process. Cap the number of clusters.
+make modal-dataset MODAL_TARGET=2 MODAL_CLUSTERS=2 MODAL_WORLDS=2
+# To request CPU Warp explicitly, use a separate archive for this device.
+COFOROBO_BATCH_DEVICE=cpu PYTHONPATH=. modal run experiments/probes/modal_apps/bare_mcp.py::batch --worlds 1 --target 1 --max-clusters 1 --dataset-dir /data/bare_cpu_warp41
+# Optional CPU deployment for the interactive service (not generation).
+COFOROBO_MCP_DEVICE=cpu PYTHONPATH=. modal deploy experiments/probes/modal_apps/bare_mcp.py
+```
+
+The comparison profiles a single landing/finish for each seed until the real
+physical stop or the end of the task. Its temporary output cannot enter the
+training volume. Reports include initialization/JIT inside the function, not
+container scheduling or image build time. An early stop is **not** a completed
+episode. Compare cost per accepted episode only when acceptance is nonzero.
+
+Production runs the full teacher branches. The number of worlds is capped by
+remaining target and budget. Each controller yields at the two solver boundaries
+on a single host thread. Compatible scenes share one mjlab simulation, expanded
+per-world model parameters, one pair of step launches and one tactile projection.
+Static poses must be initialized per scene: MJWarp does not recompute the world
+transforms of welded geoms. The scheduler regroups on changes in collision masks,
+and drops terminated lanes. Each branch retains its original controller, trace,
+coffee state and physical judge. The host still processes each controller and
+contact list; this is not device-only policy throughput. `worlds_by_tick` records
+actual execution widths, not the configured maximum. Solver ordering and
+floating-point contact forces may differ across devices and batch sizes.
+
+### Modal closed-loop measurement (seed 17950000)
+
+Two requested CPU cores and 8 GiB per function; the paired wave also used
+17950001. The report is `out/mjlab/bare_modal_ab.json`. These are **attempts**,
+not demonstrations. Each stopped on loss of grasp before the first landing.
+CPU compiled kernels, L4 reused cached kernels. No warm steady-state claim.
+
+| Warp device | World ticks | Seconds | Aggregate ticks/s | Estimated USD / 1000 ticks |
+|---|---:|---:|---:|---:|
+| CPU, 1 scene | 7,944 | 283.33 | 28.0 | 0.00157 |
+| L4, 1 scene | 8,046 | 146.14 | 55.1 | 0.00454 |
+| L4, 2 scenes | 9,134 + 10,367 | 207.79 | 93.9 | 0.00266 |
+
+Estimates use [list rates](https://modal.com/pricing) of $0.0000131/core/s,
+$0.00000222/GiB/s and $0.000206/L4/s times measured function time. This is
+not a billing statement, a measurement of the deterministic MCP service, or
+a price per successful episode. The final 1,233 ticks of the pair ran alone.
+
 ## GPU replay and phase checks
 
 ```sh

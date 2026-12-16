@@ -292,13 +292,16 @@ class SplitStep:
         # Teacher branches copy host state, never CUDA graphs or their pointers.
         return SplitStep(self.name,deterministic=self.deterministic)
 
+    def _create_simulation(self, m):
+        return simulation(m,1,deterministic=self.deterministic)
+
     def _prepare(self, m):
         # Warp prefilters collision pairs on upload. Rebuild on coffee pressure
         # node activation/deactivation; updating only geom_contype would be wrong.
         if (self.sim is None or self._model is not m or
                 not np.array_equal(m.geom_contype, self._types) or
                 not np.array_equal(m.geom_conaffinity, self._affinity)):
-            self.sim = simulation(m, 1,deterministic=self.deterministic)
+            self.sim = self._create_simulation(m)
             self.wp = import_module('warp')
             self.mw = import_module('mujoco_warp')
             self._skin = None
@@ -359,22 +362,34 @@ class SplitStep:
             else:
                 self.mw.step1(sim.wp_model,data)
             check_capacity(data)
-            # Position/velocity sensors and bias must be current before PD control.
-            for key in ('sensordata','qfrc_bias','xpos','xmat','xquat','xanchor','xaxis','subtree_com',
-                        'geom_xpos','geom_xmat','site_xpos','site_xmat','cdof','cvel'):
-                host = getattr(d,key)
-                if not host.size:
-                    continue
-                if key.endswith('xmat') and not hasattr(data,key):
-                    # Warp 4.1 stores orientations as wxyz quaternions only.
-                    quats = key.removesuffix('xmat')+'xquat'
-                    values = getattr(d,quats)
-                    values[:] = getattr(data,quats).numpy()[0]
-                    for mat,quat in zip(host,values,strict=True):
-                        mj.mju_quat2Mat(mat,quat)
-                else:
-                    host[:] = getattr(data,key).numpy()[0].reshape(host.shape)
+            self._read_begin(data,[d])
         self._active = d
+
+    @staticmethod
+    def _read_begin(data, hosts):
+        # Read each Warp buffer only once, including in multi-world control.
+        for key in ('sensordata','qfrc_bias','xpos','xmat','xquat','xanchor','xaxis','subtree_com',
+                    'geom_xpos','geom_xmat','site_xpos','site_xmat','cdof','cvel'):
+            if not getattr(hosts[0],key).size:
+                continue
+            convert = key.endswith('xmat') and not hasattr(data,key)
+            source = key.removesuffix('xmat')+'xquat' if convert else key
+            batch = getattr(data,source).numpy()
+            for i,d in enumerate(hosts):
+                values = getattr(d,source)
+                values[:] = batch[i].reshape(values.shape)
+                if convert:
+                    for mat,quat in zip(getattr(d,key),values,strict=True):
+                        mj.mju_quat2Mat(mat,quat)
+
+    @staticmethod
+    def _read_finish(mw,export,m,d,index):
+        mw.get_data_into(d,m,export,world_id=index)
+        if d.ncon:
+            d.contact.geom1[:] = d.contact.geom[:,0]
+            d.contact.geom2[:] = d.contact.geom[:,1]
+        if not all(np.isfinite(a).all() for a in (d.qpos,d.qvel,d.qacc,d.sensordata,d.efc_force)):
+            raise FloatingPointError('Nonfinite Warp state, sensors or contact forces')
 
     def finish(self, m: mj.MjModel, d: mj.MjData) -> None:
         if self.name == 'native':
@@ -393,9 +408,4 @@ class SplitStep:
                 self.mw.step2(sim.wp_model,sim.wp_data)
             export = self._mirror.fetch() if self._mirror is not None else self._export
             check_capacity(export)
-            self.mw.get_data_into(d,m,export)
-            if d.ncon:
-                d.contact.geom1[:] = d.contact.geom[:, 0]
-                d.contact.geom2[:] = d.contact.geom[:, 1]
-        if not all(np.isfinite(a).all() for a in (d.qpos,d.qvel,d.qacc,d.sensordata,d.efc_force)):
-            raise FloatingPointError('Nonfinite Warp state, sensors or contact forces')
+            self._read_finish(self.mw,export,m,d,0)

@@ -91,6 +91,63 @@ class MjlabStation(unittest.TestCase):
         cell.physics.begin(cell.model,cell.data)
         self.assertAlmostEqual(cell.physics.sim.wp_model.body_mass.numpy()[0,basket.id],basket.mass.item(),places=6)
 
+    def test_cooperative_teacher_worlds(self):
+        from coforobo_h2 import drives
+
+        from coforobo.batched_step import run_lockstep
+
+        def trial(i,lane):
+            cfg = BareStation.draw(17950000+i)
+            model,bed = cfg.build()
+            drives.apply(model)
+            goal = park(model)
+            cell = BareCell(cfg,model,bed,goal)
+            cell.physics = lane
+            cell.data.xfrc_applied[model.body('basket').id,0] = i
+            rows = []
+            for tick in range(10-i*3):
+                if tick==3:
+                    model.body('basket').mass[0] += .001*i
+                self.assertIsNone(cell.step(goal))
+                rows.append((cell.data.qpos.copy(),cell.data.geom_xpos.copy(),
+                             cell.physics.tactile(cell.skin,cell.data).copy(),cell.data.ncon))
+            return rows
+
+        results = run_lockstep(trial,[0,1])
+        self.assertEqual(results[0][1],{2:7,1:3})
+        self.assertEqual(results[1][1],{2:7})
+        for i,(rows,_) in enumerate(results):
+            single = trial(i,SplitStep())
+            for (q,geom,touch,n),(q0,geom0,touch0,n0) in zip(rows,single,strict=True):
+                np.testing.assert_allclose(q,q0,atol=2e-5,rtol=0)
+                np.testing.assert_allclose(geom,geom0,atol=2e-5,rtol=0)
+                np.testing.assert_allclose(touch,touch0,atol=.05,rtol=0)
+                self.assertEqual(n,n0)
+
+    def test_batched_restore_and_collision_regroup(self):
+        from coforobo.batched_step import run_lockstep
+        from experiments.probes.bare_dataset_stream import RunState, _capture, _restore
+
+        def branch(index,lane):
+            model,bed = self.domain.build(fixed=True)
+            goal = park(model)
+            run = RunState(model,BareCell(self.domain,model,bed,goal))
+            run.cell.physics = lane
+            self.assertIsNone(run.cell.step(goal))
+            snapshot = _capture(run)
+            if index:
+                # Force a different collision mask for one physical tick.
+                model.geom('spout').contype[0] = 4
+            self.assertIsNone(run.cell.step(goal))
+            _restore(run,snapshot)
+            self.assertIs(run.cell.physics,lane)
+            self.assertIsNone(run.cell.step(goal))
+            return run.cell.data.qpos.copy()
+
+        results = run_lockstep(branch,[0,1])
+        self.assertEqual([w for _,w in results],[{2:2,1:1}]*2)
+        np.testing.assert_allclose(results[0][0],results[1][0],atol=2e-6)
+
     def test_batched_tactile_projection(self):
         from coforobo.control.dex3 import WarpSkin
         m,_ = self.domain.build(fixed=True)
