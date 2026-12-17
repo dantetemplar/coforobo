@@ -172,6 +172,12 @@ class Config:
     tracker_fb: float = 1.
     tracker_station: bool = False       # shift by the station offset (dose target vs the demo scene)
     probe_scene: int = 0                # probe only: build the env for this scene (reference stays domain)
+    # Seat support (as the demonstrator's seat_support loop): while the demonstrator's basket rests on
+    # the fork, move the left wrist down while the fork load is under lo N and up over hi N.
+    tracker_seat: bool = False
+    tracker_seat_step: float = .0004    # m per decision
+    tracker_seat_lo: float = 1.
+    tracker_seat_hi: float = 4.
     tracker_right: bool = False         # right wrist retarget to the tamper's layout (knob, put back)
     # Servo target: 'demo' = the demonstrator's basket trajectory (CPU MuJoCo); 'nominal' = the basket
     # trajectory of this tracker's own clean nominal-layout rollout in the batched Warp env.
@@ -270,6 +276,7 @@ class TrackerAudit(torch.nn.Module):
         self.k = None
 
     def forward(self,x):
+        from coforobo.expert.v5 import OBS
         amo = self.amo.to(x.device)
         if self.k is None:
             self.k = torch.zeros(len(x),dtype=torch.long,device=x.device)
@@ -277,12 +284,14 @@ class TrackerAudit(torch.nn.Module):
             if 'anchor_r' in self.ref:
                 self.layout += layout(x[:,208:215],self.ref['anchor_r'],self.retarget)
             self.servo = torch.zeros(len(x),7,device=x.device)
+            self.dz = torch.zeros(len(x),device=x.device)
             self.scale = torch.ones(36,device=x.device)
             self.scale[14:] = self.cfg.residual_body_scale
         mu,value = self.net(x)
         # Scene features start at 215: fork, fork_b, dose target (221:224), mat, ...
         base = tracker_base(self.ref,self.k,x[:,156:201][:,amo[:28]],self.layout,self.anchor,self.cfg,
-                            x[:,201:208],self.servo,x[:,221:224]-self.ref['chute0'])
+                            x[:,201:208],self.servo,x[:,221:224]-self.ref['chute0'],
+                            x[:,OBS+25+3:OBS+25+5].sum(1),self.dz)
         self.k = self.k+1
         return shape(mu*self.scale+base,self.width),value
 
@@ -349,6 +358,10 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0):
     # Station frame: the left arm after the grip (carry, seat, return to the mat), the right arm
     # whenever it is not tamper-relative (button, tamping into the basket on the station mat).
     grip_row = int(np.argmax(loads[:,:3].min(1)>.5))
+    rest = np.flatnonzero(loads[:,3:5].sum(1)>.25)
+    seat = np.zeros(rows)
+    if len(rest):
+        seat[rest[0]:rest[-1]+1] = 1.
     ws = np.where(np.arange(rows)>=grip_row,1-weight,0.)
     ws_r = 1-weight_r
     d.qpos[:] = qpos[0]
@@ -358,7 +371,7 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0):
     return dict(goal=goal,pinv=pinv,wrist=wrist,weight=weight,anchor=qpos[0,-14:-7].copy(),
                 obj=qpos[:,-14:-7].copy(),tick=np.asarray(data['tick'][:rows]),
                 pinv_r=pinv_r,wrist_r=wrist_r,weight_r=weight_r,anchor_r=qpos[0,-7:].copy(),
-                ws=ws,ws_r=ws_r,chute0=chute0)
+                ws=ws,ws_r=ws_r,chute0=chute0,seat=seat)
 
 
 def layout(pose,anchor,retarget):
@@ -402,7 +415,7 @@ def foreign_pairs(env,mask,top=8):
     return names.most_common(top)
 
 
-def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None):
+def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None,support=None,dz=None):
     """Proportional command regulator toward the (retargeted) demonstrator goal of the next row.
 
     With pose and servo (n,7) state: closed-loop correction of the left arm toward the
@@ -417,6 +430,14 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None)
     twist = torch.cat((shift+torch.einsum('nij,nj->ni',R,lever)-lever,rotvec(R)),1)
     w = ref['weight'][k][:,None]
     target[:,14:21] += w*torch.einsum('nij,nj->ni',ref['pinv'][k],twist)
+    if cfg.tracker_seat and dz is not None and support is not None:
+        on = ref['seat'][now]>0
+        step = torch.where(support<cfg.tracker_seat_lo,-cfg.tracker_seat_step,
+                           torch.where(support>cfg.tracker_seat_hi,cfg.tracker_seat_step,0.))
+        dz.copy_(torch.where(on,(dz+step).clamp(-.015,.004),dz*.9))
+        down = torch.zeros(len(k),6,device=dz.device)
+        down[:,2] = dz
+        target[:,14:21] += torch.einsum('nij,nj->ni',ref['pinv'][k],down)
     if cfg.tracker_station and station is not None:
         twist = torch.cat((station,torch.zeros_like(station)),1)
         target[:,14:21] += ref['ws'][k][:,None]*torch.einsum('nij,nj->ni',ref['pinv'][k],twist)
@@ -566,6 +587,7 @@ class Cycle2(Cycle):
         self.t_retarget = retarget
         self.t_k = torch.zeros(self.n,dtype=torch.long,device=self.dev)
         self.t_servo = torch.zeros(self.n,7,device=self.dev)
+        self.t_dz = torch.zeros(self.n,device=self.dev)
         self.t_layout = layout(self.w.qpos[:,-14:-7],self.t_anchor,False)
         self.t_scale = torch.ones(36,device=self.dev)
         self.t_scale[14:] = self.cfg.residual_body_scale
@@ -597,6 +619,7 @@ class Cycle2(Cycle):
         k = torch.searchsorted(self.t_tick,tick.double().contiguous()).clamp_max(len(self.t_tick)-1)
         self.t_k.copy_(torch.where(park_mask,0,k))
         self.t_servo.zero_()
+        self.t_dz.zero_()
         shift,R = layout(self.w.qpos[:,-14:-7],self.t_anchor,self.t_retarget)
         pm = park_mask[:,None]
         eye = torch.eye(3,device=self.dev)
@@ -608,7 +631,7 @@ class Cycle2(Cycle):
     def tracker_action(self):
         station = (self.station.xyz[2]-self.t_ref['chute0']).expand(self.n,-1)
         return tracker_base(self.t_ref,self.t_k,self.prev[:,self.amo[:28]],self.t_layout,self.t_anchor,self.cfg,
-                            self.w.qpos[:,-14:-7],self.t_servo,station)
+                            self.w.qpos[:,-14:-7],self.t_servo,station,self.contacts.loads[:,3:5].sum(1),self.t_dz)
 
     def set_retarget(self,constants):
         c = constants
