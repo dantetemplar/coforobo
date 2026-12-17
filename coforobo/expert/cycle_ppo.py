@@ -1715,6 +1715,9 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             s,strata = starts.sample(c)
             env.reset_mixed(s,strata==0,level,rand)
             T = cfg.eval_steps
+            # Episode layout of each world relative to the demonstrator (basket shift, yaw) and the station.
+            lay_shift,lay_R = env.t_layout[0].clone(),env.t_layout[1].clone()
+            lay_yaw = torch.rad2deg(torch.atan2(lay_R[:,1,0],lay_R[:,0,0]))
             first = torch.full((env.n,len(EVENTS)),-1.,device=env.dev)
             died = torch.full((env.n,),-1.,device=env.dev)
             alive_at = {}
@@ -1790,7 +1793,25 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             out[mode+'_alive_base'] = dict(dxy=[round(float(q),4) for q in torch.quantile((env.w.qpos[:,:2]-base0[:,:2]).norm(dim=1)[al],torch.tensor([.5,.9,.99],device=env.dev))] if al.any() else None,
                                            pushed=round(float((env.push.norm(dim=1)>0).float()[al].mean()),3) if al.any() else None)
             print('BASE',mode,json.dumps(out[mode+'_alive_base']),flush=True)
-            out[mode] = dict(at_death=at_death,foreign=pairs_seen.most_common(10),servo_trace=servo_trace,stage_trace=stage_trace,alive=float(ok.float().mean()),alive_at=alive_at,
+            # Outcomes by layout: basket dx, dy (cm, 3 bins each) and yaw (3 bins).
+            seated_ = env.latched[:,EVENTS.index('seated')]
+            picked_ = env.latched[:,EVENTS.index('picked')]
+            bx = torch.bucketize(lay_shift[:,0],torch.tensor([-.01,.01],device=env.dev))
+            by_ = torch.bucketize(lay_shift[:,1],torch.tensor([-.01,.01],device=env.dev))
+            bz = torch.bucketize(lay_yaw,torch.tensor([-4.,4.],device=env.dev))
+            by_layout = {}
+            for i_ in range(3):
+                for j_ in range(3):
+                    for l_ in range(3):
+                        mm = (bx==i_)&(by_==j_)&(bz==l_)
+                        if mm.sum()<5:
+                            continue
+                        by_layout[f'x{"-0+"[i_]} y{"-0+"[j_]} yaw{"-0+"[l_]}'] = dict(
+                            n=int(mm.sum()),picked=round(float(picked_[mm].float().mean()),2),
+                            seated=round(float(seated_[mm].float().mean()),2),alive=round(float(ok[mm].float().mean()),2),
+                            contact=round(float((env.cause[mm]==CAUSES.index('contact')).float().mean()),2),
+                            grip_lost=round(float((env.cause[mm]==CAUSES.index('grip_lost')).float().mean()),2))
+            out[mode] = dict(at_death=at_death,foreign=pairs_seen.most_common(10),servo_trace=servo_trace,stage_trace=stage_trace,by_layout=by_layout,alive=float(ok.float().mean()),alive_at=alive_at,
                              rates=dict(zip(EVENTS,np.round(env.latched.float().mean(0).cpu().numpy(),4).tolist(),strict=True)),
                              median_s=when,died_quantiles=cause_time,
                              chute_dist_alive=[round(float(q),4) for q in torch.quantile(chute[ok],torch.tensor([.1,.5,.9],device=env.dev))] if ok.any() else None,
