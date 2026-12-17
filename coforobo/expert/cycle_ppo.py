@@ -29,7 +29,7 @@ import json
 import math
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -166,6 +166,13 @@ class Config:
     tracker_servo_rot: bool = True      # False: position only (the basket pivots in the compliant grip)
     tracker_servo_leak: float = 0.      # per-decision decay of the integrated correction (anti wind-up)
     tracker_servo_cap: float = 1.       # max joint-space norm of the integrated correction (rad)
+    # Feedback share of the command regulator: b = g*(target_next-command)+(1-g)*(goal_next-goal_now).
+    # g = 1 (pure P on the next goal) oscillates without damping under a one-decision action delay
+    # (x' = x + r - x_prev: |z| = 1); g < 1 adds the reference feedforward and damps it.
+    tracker_fb: float = 1.
+    # Servo target: 'demo' = the demonstrator's basket trajectory (CPU MuJoCo); 'nominal' = the basket
+    # trajectory of this tracker's own clean nominal-layout rollout in the batched Warp env.
+    tracker_servo_ref: str = 'demo'
     tracker_servo_until: int = 0        # >0: no new correction from this row; it decays by servo_after
     tracker_servo_after: float = .05
     # Residual actions are scaled before they are added to the base (policy units keep sigma ~0.01):
@@ -396,7 +403,11 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None):
         ref['_err'] = (e_pos.norm(dim=1),e_rot.norm(dim=1),servo.norm(dim=1))
         target[:,14:21] += servo
     b = torch.zeros(len(k),36,device=command.device)
-    b[:,:28] = ((target-command)/.1).clamp(-1,1)
+    e = target-command
+    if cfg.tracker_fb<1:
+        ff = ref['goal'][k]-ref['goal'][(k-1).clamp_min(0)]
+        e = cfg.tracker_fb*e+(1-cfg.tracker_fb)*ff
+    b[:,:28] = (e/.1).clamp(-1,1)
     # The env's finger dead zone is part of the interface: pre-compensate it.
     return unshape(b,cfg.hand_deadband,cfg.hand_label_tol)
 
@@ -500,6 +511,28 @@ class Cycle2(Cycle):
         self.t_layout = layout(self.w.qpos[:,-14:-7],self.t_anchor,False)
         self.t_scale = torch.ones(36,device=self.dev)
         self.t_scale[14:] = self.cfg.residual_body_scale
+
+    @torch.no_grad()
+    def record_nominal(self,starts):
+        """Basket trajectory of a clean nominal-layout tracker rollout from parking (servo off)."""
+        cfg = self.cfg
+        servo,self.cfg = cfg.tracker_servo_from,replace(cfg,tracker_servo_from=0)
+        c = np.zeros(len(STRATA),dtype=int)
+        c[0] = self.n
+        s,strata = starts.sample(c)
+        self.reset_mixed(s,strata==0,0.,0.)
+        K = len(self.t_ref['goal'])
+        obj = [self.w.qpos[:,-14:-7].clone()]
+        for _ in range(K-1):
+            self.step2(torch.zeros(self.n,36,device=self.dev))
+            obj.append(self.w.qpos[:,-14:-7].clone())
+        obj = torch.stack(obj,1)
+        ok = ~self.bad
+        self.cfg = cfg
+        if ok.sum()<self.n//2:
+            raise RuntimeError('Nominal tracker rollout failed')
+        self.t_ref['obj'] = obj[ok.nonzero()[0,0]]
+        return int(ok.sum())
 
     def tracker_reset(self,park_mask,tick):
         # Bank rows continue the demonstrator's clock at their own tick; parking starts at row 0.
@@ -1096,6 +1129,8 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
             drives.apply(dm)
             env.set_tracker(tracker_reference(dm,loaded[0][1],env.amo.cpu().numpy(),cfg.tracker_rows,cfg.tracker_fade,cfg.tracker_freeze_right,cfg.tracker_fadein_rows),
                             cfg.tracker_retarget)
+            if cfg.tracker_servo_from>0 and cfg.tracker_servo_ref=='nominal':
+                env.record_nominal(starts)
             net = Policy().cuda()
         else:
             net = Policy().cuda()
@@ -1524,6 +1559,8 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
                 keep[group[0]:group[1]] = .01
             env.set_tracker(tracker_reference(model,data,env.amo.cpu().numpy(),cfg.tracker_rows,cfg.tracker_fade,cfg.tracker_freeze_right,cfg.tracker_fadein_rows),
                             mode!='track_full_noret')
+            if cfg.tracker_servo_from>0 and cfg.tracker_servo_ref=='nominal':
+                print('NOMINAL',env.record_nominal(starts),flush=True)
             torch.manual_seed(EVAL_SEED)
             c = np.zeros(len(STRATA),dtype=int)
             c[0] = env.n
