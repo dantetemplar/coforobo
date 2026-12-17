@@ -148,6 +148,11 @@ class Config:
     # arm keeps its seat support until tracker_rows; the right arm would otherwise reach for the
     # dose button, a later skill).
     tracker_freeze_right: int = 0
+    # Exploration noise of the arm joints and the stance (action dims 14:36; log sigma; 0: log_std0).
+    # sigma 0.01 there drops the tracker's seated rate from 40% to 12% (arms) and 6.5% (stance):
+    # the grip is lost in the carry. Finger noise is absorbed by the dead zone.
+    log_std_body: float = 0.
+    log_std_min: float = -4.6
 
 
 def shape(a,width):
@@ -820,7 +825,7 @@ def learn(batch,net,opt,bank,bc_coef,cfg,actor_on):
             torch.nn.utils.clip_grad_norm_(net.parameters(),1.,error_if_nonfinite=True)
             opt.step()
             with torch.no_grad():
-                net.log_std.clamp_(-4.6,-1.6)
+                net.log_std.clamp_(cfg.log_std_min,-1.6)
         epochs += 1
         kl = torch.stack(kls[-max(1,len(kls)//epochs):]).mean().item()
         if not np.isfinite(kl):
@@ -993,6 +998,8 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
             net = Policy().cuda()
         with torch.no_grad():
             net.log_std.fill_(cfg.log_std0)
+            if cfg.log_std_body:
+                net.log_std[14:] = cfg.log_std_body
         mse = None
         if cfg.init:
             state = torch.load(cfg.init,map_location='cuda:0',weights_only=False)
@@ -1403,8 +1410,13 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             modes = tuple(m for m in modes if not m.startswith('field_'))
         for mode in [m for m in modes if m.startswith('track_')]:
             # Scripted tracker alone (no policy) from parking for eval_steps decisions.
-            level,rand = dict(track_clean=(0.,0.),track_physics=(0.,1.),track_full=(1.,1.),
-                              track_full_noret=(1.,1.))[mode]
+            level,rand = (1.,1.) if mode.startswith('track_full') else dict(track_clean=(0.,0.),track_physics=(0.,1.))[mode]
+            # Exploration-noise sensitivity: N(0, 0.01) on all action dims or on one group.
+            group = dict(track_full_noise=(0,36),track_full_noise_hands=(0,14),track_full_noise_arms=(14,28),
+                         track_full_noise_stance=(28,36)).get(mode)
+            keep = torch.zeros(36,device=env.dev)
+            if group:
+                keep[group[0]:group[1]] = .01
             env.set_tracker(tracker_reference(model,data,env.amo.cpu().numpy(),cfg.tracker_rows,cfg.tracker_fade,cfg.tracker_freeze_right),
                             mode!='track_full_noret')
             torch.manual_seed(EVAL_SEED)
@@ -1417,7 +1429,7 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             died = torch.full((env.n,),-1.,device=env.dev)
             alive_at = {}
             for t in range(T):
-                env.step2(torch.zeros(env.n,36,device=env.dev))
+                env.step2(keep*torch.randn(env.n,36,device=env.dev))
                 first = torch.where((first<0)&env.latched,t/30.,first)
                 died = torch.where((died<0)&env.bad,t/30.,died)
                 if (t+1)%150==0:
