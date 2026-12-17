@@ -133,6 +133,14 @@ class Config:
     # carried to the observed basket pose by a per-episode joint offset J+ [shift + w x (p*-a); w]
     # (J at the demonstrator's first grip), faded in with distance from parking and out with lift.
     retarget: bool = False
+    # Scripted base (replaces the field): the demonstrator's own command trajectory (domain bank
+    # motor_goal), time-indexed from the reset, tracked by a proportional command regulator and
+    # retargeted per row to the episode's basket layout (left wrist Jacobian at every demonstrator
+    # row, faded in off parking and out over the lift). Covers approach, grip, lift and carry;
+    # the PPO policy is a zero-initialized residual on top.
+    tracker: bool = False
+    tracker_rows: int = 660
+    tracker_retarget: bool = True
 
 
 def shape(a,width):
@@ -209,6 +217,82 @@ class FieldAudit(torch.nn.Module):
             mu[:,14:21] += (off-self.off)*10
             self.off = off
         return shape(mu,self.width),value
+
+
+class TrackerAudit(torch.nn.Module):
+    """Residual policy + scripted tracker base on raw audit observations (parking start)."""
+
+    def __init__(self,net,env,width):
+        super().__init__()
+        self.net,self.width = net,width
+        self.ref,self.anchor,self.retarget = env.t_ref,env.t_anchor,env.t_retarget
+        self.amo,self.cfg = env.amo,env.cfg
+        self.k = None
+
+    def forward(self,x):
+        amo = self.amo.to(x.device)
+        if self.k is None:
+            self.k = torch.zeros(len(x),dtype=torch.long,device=x.device)
+            self.layout = layout(x[:,201:208],self.anchor,self.retarget)
+        mu,value = self.net(x)
+        base = tracker_base(self.ref,self.k,x[:,156:201][:,amo[:28]],self.layout,self.anchor,self.cfg)
+        self.k = self.k+1
+        return shape(mu+base,self.width),value
+
+
+def tracker_reference(model,data,amo,rows):
+    """Demonstrator command trajectory (bank rows) with per-row left wrist retarget constants."""
+    import mujoco as mj
+    amo = np.asarray(amo)
+    rows = min(rows,len(data['motor_goal']))
+    goal = np.asarray(data['motor_goal'][:rows])[:,amo[:28]]
+    qpos = np.asarray(data['qpos'][:rows])
+    d = mj.MjData(model)
+    body = model.body('left_wrist_yaw_link').id
+    dofs = model.jnt_dofadr[model.actuator_trnid[amo[14:21],0]]
+    jp,jr = np.empty((3,model.nv)),np.empty((3,model.nv))
+    pinv,wrist = np.empty((rows,7,6)),np.empty((rows,3))
+    for k in range(rows):
+        d.qpos[:] = qpos[k]
+        mj.mj_kinematics(model,d)
+        mj.mj_comPos(model,d)
+        mj.mj_jacBody(model,d,jp,jr,body)
+        J = np.r_[jp,jr][:,dofs]
+        pinv[k] = J.T@np.linalg.solve(J@J.T+1e-6*np.eye(6),np.eye(6))
+        wrist[k] = d.xpos[body]
+    lifted = np.maximum.accumulate(qpos[:,-12]-qpos[0,-12])
+    reach = np.linalg.norm(goal[:,14:21]-goal[:1,14:21],axis=1)
+    def s(t):
+        t = np.clip(t,0,1)
+        return t*t*(3-2*t)
+    weight = s(reach/.6)*(1-s((lifted-.01)/.105))
+    return dict(goal=goal,pinv=pinv,wrist=wrist,weight=weight,anchor=qpos[0,-14:-7].copy(),
+                tick=np.asarray(data['tick'][:rows]))
+
+
+def layout(pose,anchor,retarget):
+    """Basket shift and rotation of each world relative to the demonstrator's (n,7) -> (n,3),(n,3,3)."""
+    R = matrix(pose[:,3:7].double()).float()@matrix(anchor[None,3:7].double()).float().transpose(1,2)
+    shift = pose[:,:3]-anchor[:3]
+    if not retarget:
+        R = torch.eye(3,device=pose.device).expand(len(pose),3,3).clone()
+        shift = torch.zeros_like(shift)
+    return shift,R
+
+
+def tracker_base(ref,k,command,lay,anchor,cfg):
+    """Proportional command regulator toward the (retargeted) demonstrator goal of the next row."""
+    K = len(ref['goal'])
+    k = (k+1).clamp_max(K-1)
+    target = ref['goal'][k].clone()
+    shift,R = lay
+    lever = ref['wrist'][k]-anchor[:3]
+    twist = torch.cat((shift+torch.einsum('nij,nj->ni',R,lever)-lever,rotvec(R)),1)
+    target[:,14:21] += ref['weight'][k][:,None]*torch.einsum('nij,nj->ni',ref['pinv'][k],twist)
+    b = torch.zeros(len(k),36,device=command.device)
+    b[:,:28] = ((target-command)/.1).clamp(-1,1)
+    # The env's finger dead zone is part of the interface: pre-compensate it.
+    return unshape(b,cfg.hand_deadband,cfg.hand_label_tol)
 
 
 class Shaped(torch.nn.Module):
@@ -298,6 +382,26 @@ class Cycle2(Cycle):
         self.r_home = torch.zeros(n,7,device=self.dev)
         self.r_lift = torch.zeros(n,device=self.dev)
         self.r = None
+
+    def set_tracker(self,ref,retarget=True):
+        f = {k:torch.as_tensor(v,device=self.dev,dtype=torch.float32) for k,v in ref.items() if k!='tick'}
+        self.t_anchor = f.pop('anchor')
+        self.t_ref = f
+        self.t_tick = torch.as_tensor(ref['tick'],device=self.dev,dtype=torch.float64)
+        self.t_retarget = retarget
+        self.t_k = torch.zeros(self.n,dtype=torch.long,device=self.dev)
+        self.t_layout = layout(self.w.qpos[:,-14:-7],self.t_anchor,False)
+
+    def tracker_reset(self,park_mask,tick):
+        # Bank rows continue the demonstrator's clock at their own tick; parking starts at row 0.
+        k = torch.searchsorted(self.t_tick,tick.double().contiguous()).clamp_max(len(self.t_tick)-1)
+        self.t_k.copy_(torch.where(park_mask,0,k))
+        shift,R = layout(self.w.qpos[:,-14:-7],self.t_anchor,self.t_retarget)
+        pm = park_mask[:,None]
+        self.t_layout = (torch.where(pm,shift,0.),torch.where(pm[:,:,None],R,torch.eye(3,device=self.dev)))
+
+    def tracker_action(self):
+        return tracker_base(self.t_ref,self.t_k,self.prev[:,self.amo[:28]],self.t_layout,self.t_anchor,self.cfg)
 
     def set_retarget(self,constants):
         c = constants
@@ -492,6 +596,8 @@ class Cycle2(Cycle):
             self.bed.rot.copy_(torch.where(park_mask[:,None,None],matrix(basket[:,3:7].double()),self.bed.rot))
         if getattr(self,'f_on',None) is not None:
             self.field_reset(park_mask)
+        if getattr(self,'t_ref',None) is not None:
+            self.tracker_reset(park_mask,s['tick'])
         self.push = w.qpos.new_zeros(n,3)
         self.push[:,:2] = w.qpos.new_empty(n,2).uniform_(-2.,2.)*strength[:,None]*(noise[:,None]>.7)
         self.push_at = torch.randint(0,20,(n,),device=self.dev)
@@ -527,6 +633,9 @@ class Cycle2(Cycle):
         before = self.contact_ms.clone()
         if getattr(self,'r',None) is not None:
             a = self.retarget_action(a)
+        if getattr(self,'t_ref',None) is not None:
+            a = a+self.tracker_action()
+            self.t_k += 1
         obs,r,done = self.step(shape(a,self.cfg.hand_deadband))
         self.bad |= self.broken
         done = self.bad.clone()
@@ -856,6 +965,14 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
                 g = int(np.flatnonzero(d0['loads'][:,:3].min(1)>.5)[0])
                 env.set_retarget(retarget_constants(dm,d0['qpos'][g],env.amo.cpu().numpy()))
             net = FieldResidual(field,cfg.hand_deadband,cfg.hand_label_tol).cuda()
+        elif cfg.tracker:
+            if bank is None or cfg.bc:
+                raise ValueError('Tracker residual needs banks and no BC')
+            dm,_ = BareStation.draw(domain).build()
+            drives.apply(dm)
+            env.set_tracker(tracker_reference(dm,loaded[0][1],env.amo.cpu().numpy(),cfg.tracker_rows),
+                            cfg.tracker_retarget)
+            net = Policy().cuda()
         else:
             net = Policy().cuda()
         with torch.no_grad():
@@ -966,7 +1083,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
                     raise
                 update -= 1
                 continue
-            actor_on = not ((cfg.bc or cfg.field) and update<=cfg.critic_warmup)
+            actor_on = not ((cfg.bc or cfg.field or cfg.tracker) and update<=cfg.critic_warmup)
             k = update-(cfg.critic_warmup if cfg.bc else 0)
             bc_coef = cfg.bc_weight*max(0.,1-k/cfg.bc_anneal) if cfg.bc else 0.
             for g in opt.param_groups[:1]+opt.param_groups[2:]:
@@ -1017,6 +1134,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
         if qualify and deadline-time.monotonic()>30:
             from coforobo.expert.cycle_audit import audit
             policy = (FieldAudit(net,env.amo.cpu(),cfg.field_lift,cfg.hand_deadband,env) if cfg.field
+                      else TrackerAudit(net,env,cfg.hand_deadband) if cfg.tracker
                       else Shaped(net,cfg.hand_deadband))
             judge = audit(policy,17980086,deadline)
             report.update(audit=judge,certified=judge['physical'],elapsed_s=time.monotonic()-start)
@@ -1232,7 +1350,7 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
         net = Policy().cuda()
         if cfg.init:
             net.load_state_dict(torch.load(cfg.init,map_location='cuda:0',weights_only=False)['net'])
-        else:
+        elif not all(m.startswith(('track_','field_')) for m in modes):
             with torch.enable_grad():
                 out['bc_mse'] = clone(net,bank,cfg)
         counts = np.full(len(STRATA),env.n//len(STRATA))
@@ -1267,6 +1385,51 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
                                                  strict=True)))
                 print('FIELD',mode,json.dumps(out[mode]),flush=True)
             modes = tuple(m for m in modes if not m.startswith('field_'))
+        for mode in [m for m in modes if m.startswith('track_')]:
+            # Scripted tracker alone (no policy) from parking for eval_steps decisions.
+            level,rand = dict(track_clean=(0.,0.),track_physics=(0.,1.),track_full=(1.,1.),
+                              track_full_noret=(1.,1.))[mode]
+            env.set_tracker(tracker_reference(model,data,env.amo.cpu().numpy(),cfg.tracker_rows),
+                            mode!='track_full_noret')
+            torch.manual_seed(EVAL_SEED)
+            c = np.zeros(len(STRATA),dtype=int)
+            c[0] = env.n
+            s,strata = starts.sample(c)
+            env.reset_mixed(s,strata==0,level,rand)
+            T = cfg.eval_steps
+            first = torch.full((env.n,len(EVENTS)),-1.,device=env.dev)
+            died = torch.full((env.n,),-1.,device=env.dev)
+            alive_at = {}
+            for t in range(T):
+                env.step2(torch.zeros(env.n,36,device=env.dev))
+                first = torch.where((first<0)&env.latched,t/30.,first)
+                died = torch.where((died<0)&env.bad,t/30.,died)
+                if (t+1)%150==0:
+                    alive_at[(t+1)//30] = round(float((~env.bad).float().mean()),4)
+            env.check()
+            ok = ~env.bad
+            when = {}
+            for i,name in enumerate(EVENTS):
+                got = first[:,i][first[:,i]>=0]
+                if len(got):
+                    when[name] = round(float(got.median()),2)
+            d = died[died>=0]
+            cause_time = {}
+            for i,name in enumerate(CAUSES):
+                m = (env.cause==i)&(died>=0)
+                if m.any():
+                    cause_time[name] = [round(float(q),2) for q in torch.quantile(died[m],torch.tensor([.1,.5,.9],device=env.dev))]
+            chute = (env.pose[:,:3]-env.chute).norm(dim=1)
+            out[mode] = dict(alive=float(ok.float().mean()),alive_at=alive_at,
+                             rates=dict(zip(EVENTS,np.round(env.latched.float().mean(0).cpu().numpy(),4).tolist(),strict=True)),
+                             median_s=when,died_quantiles=cause_time,
+                             chute_dist_alive=[round(float(q),4) for q in torch.quantile(chute[ok],torch.tensor([.1,.5,.9],device=env.dev))] if ok.any() else None,
+                             lift_alive=round(float((env.pose[:,2]-env.ref[:,2])[ok].median()),4) if ok.any() else None,
+                             causes=dict(zip(CAUSES,torch.bincount(env.cause,minlength=len(CAUSES)).tolist(),strict=True)))
+            print('TRACK',mode,json.dumps(out[mode]),flush=True)
+        if any(m.startswith('track_') for m in modes):
+            env.t_ref = None
+            modes = tuple(m for m in modes if not m.startswith('track_'))
         if cfg.pregrasp_gain>0:
             out['grasp_offset'] = env.set_grasp(bank)
         if 'fingers' in modes:
