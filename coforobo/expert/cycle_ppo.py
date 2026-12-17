@@ -82,6 +82,15 @@ class Config:
     frontier: int = 0               # 0: all bank strata from the start; k>0: unlock skills in cycle order,
                                     # starting with the first k, one more when the newest reaches promote
     promote: float = .5
+    # Contact-budget curriculum (training only; evaluations and the audit stay strict).
+    # A non-whitelisted contact costs contact_cost per decision-length (33 ms) of contact and
+    # ends the episode once the episode's contact time exceeds the budget. The budget is
+    # contact_budget ms until relax_until of the run time, then shrinks linearly to 0 at strict_at.
+    contact_budget: float = 0.      # 0 = v1 rule (any contact is fatal)
+    contact_cost: float = 1.
+    relax_until: float = .4
+    strict_at: float = .85
+    viable: float = .5              # drop bank strata whose hold-still survival (2 s) is below this
 
 
 def quat_mul(a,b):
@@ -99,7 +108,11 @@ class Cycle2(Cycle):
         self.broken = torch.zeros(n,dtype=torch.bool,device='cuda:0')
         self.cause = torch.zeros(n,dtype=torch.long,device='cuda:0')
         self.capacity = torch.zeros((),dtype=torch.bool,device='cuda:0')
+        self.contact_ms = torch.zeros(n,device='cuda:0')
+        self.budget = torch.zeros((),device='cuda:0')
         super().__init__(n,seed)
+        # Contacts are judged by the budget below (budget 0 reproduces the v1 rule exactly).
+        self.fatal.fill_(False)
         self.cfg = cfg
         m = self.m
         q = park(m)
@@ -121,7 +134,10 @@ class Cycle2(Cycle):
         # Only the shared contact count cannot be attributed to one world.
         self.capacity.logical_or_(w.nacon[0]>d.naconmax)
         loads = self.contacts.loads
-        flags = torch.stack((loads[:,20]>0,(self.status[:,0]>0)&(loads[:,:3].amin(1)<=.5),w.qpos[:,2]<.88,
+        self.contact_ms.add_(((loads[:,20]>0)&~self.bad).float())
+        over = self.contact_ms>self.budget
+        self.bad.logical_or_(over)
+        flags = torch.stack((over,(self.status[:,0]>0)&(loads[:,:3].amin(1)<=.5),w.qpos[:,2]<.88,
                              (loads[:,5]>.2)|(w.qpos[:,self.station.travel]>.008),
                              (loads[:,7]>0)|(loads[:,9:12].sum(1)>.5)|(self.peak>=115.),self.bed.bad),1)
         code = torch.where(flags.any(1),flags.float().argmax(1)+1,7)
@@ -168,6 +184,7 @@ class Cycle2(Cycle):
         self.invalid.zero_()
         self.broken.zero_()
         self.cause.zero_()
+        self.contact_ms.zero_()
         self.capacity.zero_()
         self.peak.zero_()
         self.bed.reset(s)
@@ -236,6 +253,7 @@ class Cycle2(Cycle):
 
     def step2(self,a):
         was = self.bad.clone()
+        before = self.contact_ms.clone()
         obs,r,done = self.step(a)
         self.bad |= self.broken
         done = self.bad.clone()
@@ -245,7 +263,9 @@ class Cycle2(Cycle):
         self.latched |= now
         cfg = self.cfg
         # v1 reward minus its own failure value, plus explicit costs and bonuses.
-        r = torch.where(self.bad&~was,-cfg.fail_cost,torch.where(was,0.,r-cfg.time_cost+(new.float()@self.bonus)))
+        touch = cfg.contact_cost*(self.contact_ms-before)/33.
+        r = torch.where(self.bad&~was,-cfg.fail_cost,
+                        torch.where(was,0.,r-cfg.time_cost-touch+(new.float()@self.bonus)))
         return obs,r,done,new
 
 
@@ -311,6 +331,8 @@ class Starts:
         strata = torch.as_tensor(np.repeat(np.arange(len(counts)),counts),device=env.dev)
         strata = strata[torch.randperm(env.n,device=env.dev)]
         s = {k:v.clone() for k,v in self.park.items()}
+        self.rows = torch.zeros(env.n,dtype=torch.long,device=env.dev)
+        self.missing = []
         if self.bank is not None:
             rows = torch.zeros(env.n,dtype=torch.long,device=env.dev)
             for i,ids in enumerate(self.bank.ids):
@@ -319,6 +341,8 @@ class Starts:
                 if k:
                     rows[mask] = ids[torch.randint(len(ids),(k,),device=ids.device)]
             take = strata>0
+            self.rows = torch.where(take,rows,-1)
+            self.missing = sorted(set(self.bank.data)-set(s))
             for k,v in self.bank.data.items():
                 if k in s:
                     s[k][take] = v[rows[take]].to(s[k].dtype)
@@ -363,6 +387,7 @@ def rollout(env: Cycle2,starts: Starts,net,counts,steps,level,cfg,explore=True,r
     success = alive&((progress>=.5)|gained.any(1))
     info = dict(steps=i+1,alive=alive,success=success,gained=gained,strata=strata,
                 return_mean=total.mean().item(),reached=env.latched.clone(),broken=int(env.broken.sum()),
+                contact_ms=round(float(env.contact_ms.mean()),2),
                 causes=dict(zip(CAUSES,torch.bincount(env.cause,minlength=len(CAUSES)).tolist(),strict=True)))
     if not explore:
         return None,info
@@ -428,6 +453,33 @@ def clone(net,bank,cfg):
 
 
 @torch.no_grad()
+def viability(env,starts,steps=60):
+    """Hold-still survival per stratum under the strict rule, no randomization.
+
+    A bank start that cannot survive 2 s of zero commands is a defect of the start
+    (restore or task rule), not something a policy can learn from.
+    """
+    budget = env.budget.clone()
+    env.budget.zero_()
+    counts = np.full(len(STRATA),env.n//len(STRATA))
+    counts[0] += env.n-counts.sum()
+    counts[~np.asarray(starts.available)] = 0
+    counts[0] += env.n-counts.sum()
+    try:
+        s,strata = starts.sample(counts)
+        env.reset_mixed(s,strata==0,0.,0.)
+        a = torch.zeros(env.n,36,device=env.dev)
+        for _ in range(steps):
+            env.step2(a)
+        env.check()
+    finally:
+        env.budget.copy_(budget)
+    alive = (~env.bad).cpu().numpy()
+    st = strata.cpu().numpy()
+    return {name:round(float(alive[st==i].mean()),3) for i,name in enumerate(STRATA) if (st==i).any()}
+
+
+@torch.no_grad()
 def evaluate(env,starts,net,cfg):
     """Deterministic, from parking, fixed tool layouts (same RNG stream every call)."""
     state = torch.cuda.get_rng_state()
@@ -435,12 +487,15 @@ def evaluate(env,starts,net,cfg):
     torch.manual_seed(EVAL_SEED)
     saved = (env.cfg.tool_xy,env.cfg.tool_yaw)
     env.cfg.tool_xy,env.cfg.tool_yaw = cfg.eval_xy,cfg.eval_yaw
+    budget = env.budget.clone()
+    env.budget.zero_()
     try:
         counts = np.zeros(len(STRATA),dtype=int)
         counts[0] = env.n
         _,info = rollout(env,starts,net,counts,cfg.eval_steps,1.,cfg,explore=False,randomize=1.)
     finally:
         env.cfg.tool_xy,env.cfg.tool_yaw = saved
+        env.budget.copy_(budget)
         torch.cuda.set_rng_state(state)
         torch.set_rng_state(cpu)
     reached = info['reached'].float().mean(0).tolist()
@@ -492,6 +547,12 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
                     bank.x = torch.cat((bank.x,part.x))
                     bank.y = torch.cat((bank.y,part.y))
         starts = Starts(env,bank)
+        hold = {}
+        if bank is not None and cfg.viable>0:
+            hold = viability(env,starts)
+            for i,name in enumerate(STRATA):
+                if i>0 and hold.get(name,0.)<cfg.viable:
+                    starts.available[i] = False
         net = Policy().cuda()
         with torch.no_grad():
             net.log_std.fill_(cfg.log_std0)
@@ -539,7 +600,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
 
         curriculum = Curriculum(STRATA,starts.available,cfg.frontier,cfg.promote)
         log(dict(task=TASK,label=label,run=folder.name,domain=domain,bc_seeds=seeds,worlds=worlds,bc_mse=mse,
-                 bc_rows=0 if bank is None else len(bank.x),config=asdict(cfg),
+                 bc_rows=0 if bank is None else len(bank.x),config=asdict(cfg),hold=hold,
                  strata=[n for n,a in zip(STRATA,starts.available,strict=True) if a]))
         t_eval = time.monotonic()
         before = evaluate(env,starts,net,cfg)
@@ -567,6 +628,9 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
             tick = now
             torch.manual_seed(seed+update)
             level = min(1.,.25+.75*update/cfg.ramp)
+            frac = (now-start)/seconds
+            budget = cfg.contact_budget*float(np.clip((cfg.strict_at-frac)/(cfg.strict_at-cfg.relax_until),0.,1.))
+            env.budget.fill_(budget)
             trial = update%cfg.trial_every==0
             if trial:
                 counts = np.zeros(len(STRATA),dtype=int)
@@ -617,7 +681,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
             log(dict(update=update,trial=trial,iteration_s=round(elapsed,2),steps=info['steps'],level=round(level,3),
                      lr=lr,sigma=float(net.log_std.exp().mean()),bc_coef=bc_coef,actor=actor_on,
                      return_mean=info['return_mean'],transitions=info['transitions'],broken=info['broken'],
-                     causes=info['causes'],**stats,
+                     causes=info['causes'],contact_ms=info['contact_ms'],budget=round(budget,1),**stats,
                      events=dict(zip(EVENTS,gained,strict=True)),by_start=by,
                      weights=dict(zip(STRATA,np.round(curriculum.weights(),3).tolist(),strict=True)),
                      open=curriculum.open,unlocked=unlocked))
@@ -640,3 +704,67 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
         commit()
         return report
 
+
+
+@torch.no_grad()
+def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217):
+    """Per stratum: who survives a reset followed by (hold | demonstrator replay | BC policy), and why not."""
+    out = {}
+    wp.init()
+    stream = torch.cuda.Stream()
+    torch.manual_seed(seed)
+    with torch.cuda.stream(stream),wp.ScopedStream(wp.stream_from_torch(stream)):
+        loaded = [load_bank(raw) for raw in banks]
+        env = Cycle2(worlds,loaded[0][0],cfg)
+        from coforobo_h2 import drives
+
+        from coforobo.env.bare import BareStation
+        from experiments.probes.cycle_labels import align
+        key,data,bins = loaded[0]
+        model,_ = BareStation.draw(key).build()
+        drives.apply(model)
+        if 'motor_goal' not in data:
+            data['motor_goal'] = align(model,data)
+        bank = Bank(env,data,bins,None)
+        out['bank_keys'] = sorted(bank.data)
+        out['rows'] = len(bank.y)
+        starts = Starts(env,bank)
+        out['park_keys'] = sorted(starts.park)
+        net = Policy().cuda()
+        with torch.enable_grad():
+            out['bc_mse'] = clone(net,bank,cfg)
+        counts = np.full(len(STRATA),env.n//len(STRATA))
+        counts[0] += env.n-counts.sum()
+        for mode in ('hold','replay','policy'):
+            torch.manual_seed(seed)
+            s,strata = starts.sample(counts)
+            rows = starts.rows.clone()
+            x = env.reset_mixed(s,strata==0,0.,0.)
+            # Contacts at the reset itself (before any tick): loads are restored from the bank.
+            first = torch.full((env.n,),steps,device=env.dev)
+            for t in range(steps):
+                if mode=='hold':
+                    a = torch.zeros(env.n,36,device=env.dev)
+                elif mode=='replay':
+                    a = torch.zeros(env.n,36,device=env.dev)
+                    ids = (rows+t).clamp(0,len(bank.y)-1)
+                    a[:,:28] = torch.where((rows>=0)[:,None],bank.y[ids],0.)
+                else:
+                    a = net(x)[0]
+                x,_,done,_ = env.step2(a)
+                first = torch.where(done&(first==steps),t,first)
+            env.check()
+            res = {}
+            cause = env.cause.cpu().numpy()
+            out['not_restored'] = starts.missing
+            st = strata.cpu().numpy()
+            fi = first.cpu().numpy()
+            for i,name in enumerate(STRATA):
+                mask = st==i
+                c = np.bincount(cause[mask],minlength=len(CAUSES))
+                res[name] = dict(n=int(mask.sum()),alive=round(float((~env.bad).cpu().numpy()[mask].mean()),3),
+                                 first_fail_median=float(np.median(fi[mask])),
+                                 causes={k:int(v) for k,v in zip(CAUSES,c,strict=True) if v and k!='alive'})
+            out[mode] = res
+            print('PROBE',mode,json.dumps(res),flush=True)
+    return out

@@ -129,6 +129,9 @@ class Cycle:
         self.invalid = torch.zeros((),device=self.dev,dtype=torch.bool)
         self.status = w.qpos.new_zeros(n,6)
         self.bad = torch.zeros(n,dtype=torch.bool,device=self.dev)
+        # Any non-whitelisted contact ends the episode (v1 rule). A subclass may clear
+        # this before graph capture's replays to apply its own contact budget.
+        self.fatal = torch.ones((),dtype=torch.bool,device=self.dev)
         self.touch = w.qpos.new_zeros(n,66)
         self.peak = w.qpos.new_zeros(n)
         self.pressed = self.bad.clone()
@@ -200,7 +203,7 @@ class Cycle:
         self.pressed.logical_or_((force>50)&(loads[:,12]>.5*force)&(loads[:,6]>.5)&grip)
         self.released.logical_or_(self.pressed&(force<.5)&(w.qpos[:,-5]-self.ref[:,9]>.06))
         lost = picked & (~grip | (loads[:,7]>0) | torch.where(returned,pos[:,2]<self.level_z-.003,(mat>=.1)|(height<.095)))
-        self.bad.logical_or_(lost | (loads[:,20]>0) | (pad>6.) | (travel>.008) | ((pad>.2)&~seated)
+        self.bad.logical_or_(lost | ((loads[:,20]>0)&self.fatal) | (pad>6.) | (travel>.008) | ((pad>.2)&~seated)
                              | ((dose>0)&(~level|((dose<3500)&~seated))) | (w.qpos[:,2]<.88)
                              | ((loads[:,9:12].sum(1)>.5)&~returned) | (self.peak>=115.) | self.bed.bad)
 

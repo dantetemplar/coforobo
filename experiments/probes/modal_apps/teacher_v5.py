@@ -213,12 +213,12 @@ def cycle2(mode: str='bc',budget_s: int=3600,label: str='',overrides: str='{}'):
     import dataclasses
     import time
     start = time.monotonic()
-    if mode not in ('bc','scratch') or not 300<=budget_s<=6000:
+    if mode not in ('bc','scratch','probe') or not 300<=budget_s<=6000:
         raise ValueError('Invalid cycle2 job')
     # FIXES (and the bank provenance check) depend on this flag at import time.
     os.environ['COFOROBO_CCD_PACKED'] = '1'
     setup()
-    from coforobo.expert.cycle_ppo import Config, train
+    from coforobo.expert.cycle_ppo import Config, probe, train
     volume.reload()
     # Motor-aligned banks (cycle_labels): BC targets after wrist correction.
     paths = sorted((root/'banks'/'aligned').glob('*.npz'))
@@ -227,6 +227,8 @@ def cycle2(mode: str='bc',budget_s: int=3600,label: str='',overrides: str='{}'):
     banks = [p.read_bytes() for p in paths]
     cfg = dataclasses.replace(Config(bc=mode=='bc'),**json.loads(overrides))
     print('BANKS',[p.stem for p in paths],'CONFIG',dataclasses.asdict(cfg),flush=True)
+    if mode=='probe':
+        return probe(banks,cfg)
     return train(banks,root/'cycle2',volume.commit,cfg,seconds=max(60,budget_s-int(time.monotonic()-start)),
                  label=label or mode)
 
