@@ -181,6 +181,7 @@ class Config:
     # Grip loop: close the left fingers further (demo closing direction) while the weakest
     # handle-finger load is below tracker_grip_lo; relax slowly above tracker_grip_hi.
     tracker_grip: bool = False
+    tracker_limit_weight: float = 0.   # wpinv margin (rad); .2 avoids the left wrist pitch limit at the seat
     tracker_grip_lo: float = 1.5
     tracker_grip_hi: float = 4.
     tracker_grip_step: float = .003
@@ -307,7 +308,18 @@ class TrackerAudit(torch.nn.Module):
         return shape(mu*self.scale+base,self.width),value
 
 
-def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0):
+def wpinv(J,q,limits,margin=0.):
+    """Right pseudo-inverse of a 6x7 arm Jacobian; with margin > 0, joints closer than margin (rad)
+    to a command limit are weighted (margin/distance)^2 so the redundancy avoids them."""
+    w = np.ones(J.shape[1])
+    if margin>0:
+        dist = np.minimum(q-limits[:,0],limits[:,1]-q)
+        w = np.clip((margin/np.maximum(dist,1e-3))**2,1.,1e4)
+    Wi = np.diag(1/w)
+    return Wi@J.T@np.linalg.solve(J@Wi@J.T+1e-6*np.eye(len(J)),np.eye(len(J)))
+
+
+def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0,limit_weight=0.):
     """Demonstrator command trajectory (bank rows) with per-row left wrist retarget constants."""
     import mujoco as mj
     amo = np.asarray(amo)
@@ -331,11 +343,11 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0):
         mj.mj_comPos(model,d)
         mj.mj_jacBody(model,d,jp,jr,body)
         J = np.r_[jp,jr][:,dofs]
-        pinv[k] = J.T@np.linalg.solve(J@J.T+1e-6*np.eye(6),np.eye(6))
+        pinv[k] = wpinv(J,goal[k,14:21],model.actuator_ctrlrange[amo[14:21]],limit_weight)
         wrist[k] = d.xpos[body]
         mj.mj_jacBody(model,d,jp,jr,body_r)
         J = np.r_[jp,jr][:,dofs_r]
-        pinv_r[k] = J.T@np.linalg.solve(J@J.T+1e-6*np.eye(6),np.eye(6))
+        pinv_r[k] = wpinv(J,goal[k,21:28],model.actuator_ctrlrange[amo[21:28]],limit_weight)
         wrist_r[k] = d.xpos[body_r]
     lifted = np.maximum.accumulate(qpos[:,-12]-qpos[0,-12])
     reach = np.linalg.norm(goal[:,14:21]-goal[:1,14:21],axis=1)
@@ -1257,7 +1269,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
                 raise ValueError('Tracker residual needs banks and no BC')
             dm,_ = BareStation.draw(domain).build()
             drives.apply(dm)
-            env.set_tracker(tracker_reference(dm,loaded[0][1],env.amo.cpu().numpy(),cfg.tracker_rows,cfg.tracker_fade,cfg.tracker_freeze_right,cfg.tracker_fadein_rows),
+            env.set_tracker(tracker_reference(dm,loaded[0][1],env.amo.cpu().numpy(),cfg.tracker_rows,cfg.tracker_fade,cfg.tracker_freeze_right,cfg.tracker_fadein_rows,cfg.tracker_limit_weight),
                             cfg.tracker_retarget)
             if cfg.tracker_servo_from>0 and cfg.tracker_servo_ref=='nominal':
                 env.record_nominal(starts)
@@ -1690,7 +1702,7 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             keep = torch.zeros(36,device=env.dev)
             if group:
                 keep[group[0]:group[1]] = .01
-            env.set_tracker(tracker_reference(model,data,env.amo.cpu().numpy(),cfg.tracker_rows,cfg.tracker_fade,cfg.tracker_freeze_right,cfg.tracker_fadein_rows),
+            env.set_tracker(tracker_reference(model,data,env.amo.cpu().numpy(),cfg.tracker_rows,cfg.tracker_fade,cfg.tracker_freeze_right,cfg.tracker_fadein_rows,cfg.tracker_limit_weight),
                             mode!='track_full_noret')
             if cfg.tracker_servo_from>0 and cfg.tracker_servo_ref=='nominal':
                 print('NOMINAL',env.record_nominal(starts),flush=True)
