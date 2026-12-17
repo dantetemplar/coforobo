@@ -68,7 +68,10 @@ class Config:
     gamma: float = .995
     lam: float = .95
     horizon: int = 60               # decisions per mixed-strata window (2 s)
-    trial: int = 240                # decisions per autonomous trial from parking (8 s)
+    # Decisions per autonomous trial from parking. Must cover the evaluation horizon: v4 without
+    # BC survived 99% of 8 s trials but hit the torso at ~10 s in all 2048 11 s evaluations
+    # (integrated command bias after the trained horizon).
+    trial: int = 330
     trial_every: int = 5
     time_cost: float = .01
     fail_cost: float = 8.
@@ -561,6 +564,8 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
           label=''):
     start = time.monotonic()
     deadline = start+seconds
+    if cfg.trial<cfg.eval_steps:
+        raise ValueError('Parking trials shorter than the evaluation horizon')
     if not 60<=seconds<=6000 or worlds!=2048:
         raise ValueError('Invalid budget')
     loaded = [load_bank(raw) for raw in banks]
