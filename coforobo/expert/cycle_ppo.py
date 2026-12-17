@@ -122,6 +122,13 @@ class Config:
     # the 14 arm joints and hold the perturbed pose, so the policy learns to return to the
     # demonstrator's funnel instead of only replaying it.
     approach_noise: float = 0.
+    # Structured teacher: a frozen command-space field (cycle_field recipe, fitted here on the
+    # first 8 s of every bank) drives the pickup; the PPO policy is a residual on top of it with
+    # privileged observations. The field sees only its own command state since the reset and the
+    # initial basket pose, and is switched off for good once the basket is field_lift above its
+    # initial height (or at reset if the basket is already picked).
+    field: bool = False
+    field_lift: float = .115
 
 
 def shape(a,width):
@@ -139,6 +146,45 @@ def unshape(y,width,tol):
     h = y[:,:14]
     h = torch.where(h.abs()>tol,h+width*torch.sign(h),0.)
     return torch.cat((h,y[:,14:]),1)
+
+
+class FieldResidual(Policy):
+    """Frozen command-space field + zero-initialized residual MLP (the PPO policy)."""
+
+    def __init__(self,field,width,tol):
+        super().__init__()
+        self.field = field
+        for q in field.parameters():
+            q.requires_grad_(False)
+        self.width,self.tol = width,tol
+
+    def forward(self,x):
+        from coforobo.expert.cycle_train import INPUT
+        mu,value = super().forward(x[:,:INPUT])
+        extra = x[:,INPUT:]
+        f = torch.zeros_like(mu)
+        f[:,:28] = self.field(extra[:,:28]*3,extra[:,28:32])
+        return mu+unshape(f,self.width,self.tol)*extra[:,32:33],value
+
+
+class FieldAudit(torch.nn.Module):
+    """FieldResidual on raw audit observations: field state from the first observation."""
+
+    def __init__(self,net,amo,lift,width):
+        super().__init__()
+        self.net,self.lift,self.width = net,lift,width
+        self.register_buffer('amo',torch.as_tensor(amo))
+        self.initial = None
+
+    def forward(self,x):
+        from experiments.probes.cycle_field import scene
+        prev,pose = x[:,156:201][:,self.amo.to(x.device)],x[:,201:208]
+        if self.initial is None:
+            self.initial,self.context,self.z0 = prev.clone(),scene(pose),pose[:,2].clone()
+            self.on = torch.ones(len(x),dtype=torch.bool,device=x.device)
+        self.on &= pose[:,2]-self.z0<self.lift
+        mu,value = self.net(torch.cat((x,prev-self.initial,self.context,self.on.float()[:,None]),1))
+        return shape(mu,self.width),value
 
 
 class Shaped(torch.nn.Module):
@@ -183,6 +229,33 @@ class Cycle2(Cycle):
         self.cap_geom = m.geom('cap').id
         self.grasp_bodies = torch.as_tensor([m.body(b).id for b in cfg.pregrasp_bodies],device=self.dev)
         self.grasp_offset = None
+
+    def set_field_reference(self,goal0,pose0):
+        """Demonstrator tick-0 command and basket pose: the field's origin for bank-row resets."""
+        from experiments.probes.cycle_field import scene
+        self.ref_goal = goal0.to(self.dev,torch.float32)
+        self.ref_context = scene(pose0.to(self.dev,torch.float32)[None])[0]
+        self.ref_z = float(pose0[2])
+        n = self.n
+        self.f_initial = torch.zeros(n,28,device=self.dev)
+        self.f_context = torch.zeros(n,4,device=self.dev)
+        self.f_z0 = torch.zeros(n,device=self.dev)
+        self.f_on = torch.zeros(n,dtype=torch.bool,device=self.dev)
+
+    def field_reset(self,park_mask):
+        from experiments.probes.cycle_field import scene
+        pm = park_mask[:,None]
+        self.f_initial.copy_(torch.where(pm,self.prev[:,self.amo],self.ref_goal))
+        self.f_context.copy_(torch.where(pm,scene(self.w.qpos[:,-14:-7]),self.ref_context))
+        self.f_z0.copy_(torch.where(park_mask,self.w.qpos[:,-12],self.ref_z))
+        self.f_on.copy_((self.status[:,0]==0)&(self.w.qpos[:,-12]-self.f_z0<self.cfg.field_lift))
+
+    def observe(self):
+        x = super().observe()
+        if getattr(self,'f_on',None) is None:
+            return x
+        self.f_on &= self.w.qpos[:,-12]-self.f_z0<self.cfg.field_lift
+        return torch.cat((x,self.prev[:,self.amo]-self.f_initial,self.f_context,self.f_on.float()[:,None]),1)
 
     def set_grasp(self,bank):
         """Mount and thumb poses at the demonstrator's first grip rows, in the basket frame."""
@@ -319,6 +392,8 @@ class Cycle2(Cycle):
             basket = w.qpos[:,-14:-7]
             self.bed.last.copy_(torch.where(park_mask[:,None],basket[:,:3].double(),self.bed.last))
             self.bed.rot.copy_(torch.where(park_mask[:,None,None],matrix(basket[:,3:7].double()),self.bed.rot))
+        if getattr(self,'f_on',None) is not None:
+            self.field_reset(park_mask)
         self.push = w.qpos.new_zeros(n,3)
         self.push[:,:2] = w.qpos.new_empty(n,2).uniform_(-2.,2.)*strength[:,None]*(noise[:,None]>.7)
         self.push_at = torch.randint(0,20,(n,),device=self.dev)
@@ -667,7 +742,17 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
             for i,name in enumerate(STRATA):
                 if i>0 and hold.get(name,0.)<cfg.viable:
                     starts.available[i] = False
-        net = Policy().cuda()
+        if cfg.field:
+            if bank is None or cfg.bc:
+                raise ValueError('Field residual needs banks and no BC')
+            with torch.enable_grad():
+                field = fit_field(loaded,env.amo,env.dev)
+            d0 = loaded[0][1]
+            env.set_field_reference(torch.as_tensor(d0['motor_goal'][0],device=env.dev)[env.amo],
+                                    torch.as_tensor(d0['qpos'][0,-14:-7]))
+            net = FieldResidual(field,cfg.hand_deadband,cfg.hand_label_tol).cuda()
+        else:
+            net = Policy().cuda()
         with torch.no_grad():
             net.log_std.fill_(cfg.log_std0)
         mse = None
@@ -776,7 +861,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
                     raise
                 update -= 1
                 continue
-            actor_on = not (cfg.bc and update<=cfg.critic_warmup)
+            actor_on = not ((cfg.bc or cfg.field) and update<=cfg.critic_warmup)
             k = update-(cfg.critic_warmup if cfg.bc else 0)
             bc_coef = cfg.bc_weight*max(0.,1-k/cfg.bc_anneal) if cfg.bc else 0.
             for g in opt.param_groups[:1]+opt.param_groups[2:]:
@@ -826,7 +911,9 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
                       elapsed_s=time.monotonic()-start)
         if qualify and deadline-time.monotonic()>30:
             from coforobo.expert.cycle_audit import audit
-            judge = audit(Shaped(net,cfg.hand_deadband),17980086,deadline)
+            policy = (FieldAudit(net,env.amo.cpu(),cfg.field_lift,cfg.hand_deadband) if cfg.field
+                      else Shaped(net,cfg.hand_deadband))
+            judge = audit(policy,17980086,deadline)
             report.update(audit=judge,certified=judge['physical'],elapsed_s=time.monotonic()-start)
             log(dict(audit=judge))
         (folder/'result.json').write_text(json.dumps(report,indent=2))
@@ -963,6 +1050,55 @@ def pairs(env,starts,net,cfg,steps=240):
             sorted(seen.items(),key=lambda kv:-len(kv[1]['worlds']))[:25]}
 
 
+def fit_field(loaded,amo,dev,seed=4217,iters=4500):
+    """cycle_field's denoising command-space field on the first 8 s of every bank (same recipe)."""
+    from experiments.probes.cycle_field import Field, scene
+    contexts,positions,labels = [],[],[]
+    for _,data,_ in loaded:
+        p = torch.as_tensor(data['motor_goal'][:241],device=dev,dtype=torch.float32)[:,amo]
+        pose = torch.as_tensor(data['qpos'][:1,-14:-7],device=dev,dtype=torch.float32)
+        contexts.append(scene(pose).expand(240,-1))
+        positions.append(p[:-1]-p[0])
+        labels.append(torch.diff(p,dim=0)/.1)
+    s,x,y = map(torch.cat,(contexts,positions,labels))
+    gen = torch.Generator(device=dev).manual_seed(seed)
+    torch.manual_seed(seed)
+    net = Field().to(dev)
+    opt = torch.optim.AdamW(net.parameters(),lr=1e-3,fused=True)
+    for it in range(iters):
+        if it in (2500,3500,4200):
+            opt.param_groups[0]['lr'] *= .25
+        idx = torch.randint(len(x),(512,),device=dev,generator=gen)
+        t = y[idx]
+        noise = torch.randn(t.shape,device=dev,generator=gen)*.02
+        u = t/t.norm(dim=1,keepdim=True).clamp_min(.01)
+        noise = noise-u*(u*noise).sum(1,keepdim=True)
+        if it>=3500:
+            noise *= .35
+        loss = (net((x[idx]+noise)*3,s[idx])-t+.18*noise/.1).square().mean()
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+    return net.eval()
+
+
+class FieldDriver:
+    """Runs the field in the batched env: command-space state since the reset, initial basket pose."""
+
+    def __init__(self,field,env,cfg):
+        from experiments.probes.cycle_field import scene
+        self.field,self.env,self.cfg = field,env,cfg
+        self.initial = env.prev[:,env.amo].clone()
+        self.context = scene(env.w.qpos[:,-14:-7])
+
+    def __call__(self):
+        env = self.env
+        a = torch.zeros(env.n,36,device=env.dev)
+        a[:,:28] = self.field((env.prev[:,env.amo]-self.initial)*3,self.context)
+        # The env's finger dead zone is part of the interface: pre-compensate it.
+        return unshape(a,self.cfg.hand_deadband,self.cfg.hand_label_tol)
+
+
 @torch.no_grad()
 def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','replay','policy')):
     """Per stratum: who survives a reset followed by (hold | demonstrator replay | BC policy), and why not."""
@@ -996,6 +1132,36 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
                 out['bc_mse'] = clone(net,bank,cfg)
         counts = np.full(len(STRATA),env.n//len(STRATA))
         counts[0] += env.n-counts.sum()
+        if any(m.startswith('field_') for m in modes):
+            for k,(key_,data_,_) in enumerate(loaded):
+                if 'motor_goal' not in data_:
+                    model_,_ = BareStation.draw(key_).build()
+                    drives.apply(model_)
+                    data_['motor_goal'] = align(model_,data_)
+            with torch.enable_grad():
+                field = fit_field(loaded,env.amo,env.dev)
+            for mode in [m for m in modes if m.startswith('field_')]:
+                level,rand = dict(field_clean=(0.,0.),field_physics=(0.,1.),field_full=(1.,1.))[mode]
+                torch.manual_seed(EVAL_SEED)
+                c = np.zeros(len(STRATA),dtype=int)
+                c[0] = env.n
+                s,strata = starts.sample(c)
+                env.reset_mixed(s,strata==0,level,rand)
+                drive = FieldDriver(field,env,cfg)
+                first = torch.full((env.n,),-1.,device=env.dev)
+                for t in range(330):
+                    env.step2(drive())
+                    first = torch.where((first<0)&env.latched[:,EVENTS.index('picked')],t/30.,first)
+                env.check()
+                got = first[first>=0]
+                out[mode] = dict(alive=float((~env.bad).float().mean()),
+                                 rates=dict(zip(EVENTS,np.round(env.latched.float().mean(0).cpu().numpy(),4).tolist(),
+                                                strict=True)),
+                                 picked_at_median=float(got.median()) if len(got) else None,
+                                 causes=dict(zip(CAUSES,torch.bincount(env.cause,minlength=len(CAUSES)).tolist(),
+                                                 strict=True)))
+                print('FIELD',mode,json.dumps(out[mode]),flush=True)
+            modes = tuple(m for m in modes if not m.startswith('field_'))
         if cfg.pregrasp_gain>0:
             out['grasp_offset'] = env.set_grasp(bank)
         if 'fingers' in modes:
