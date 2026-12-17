@@ -1614,7 +1614,8 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
         for mode in [m for m in modes if m.startswith('track_')]:
             # Scripted tracker alone (no policy) from parking for eval_steps decisions.
             level,rand = (1.,1.) if mode.startswith('track_full') else dict(track_clean=(0.,0.),track_physics=(0.,1.),
-                                                                            track_cycle=(0.,0.),track_cycle_physics=(0.,1.))[mode]
+                                                                            track_cycle=(0.,0.),track_cycle_physics=(0.,1.),
+                                                                            track_cycle_full=(1.,1.))[mode]
             # Exploration-noise sensitivity: N(0, 0.01) on all action dims or on one group.
             group = dict(track_full_noise=(0,36),track_full_pink=(0,36),track_full_pink_body=(14,36),
                          track_full_red_body=(14,36),track_full_noise_hands=(0,14),track_full_noise_arms=(14,28),
