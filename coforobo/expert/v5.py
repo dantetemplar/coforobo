@@ -13,6 +13,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from coforobo.expert.v5_scene import COFFEE_DIM, SCENE_DIM, StationGeometry, coffee_state
 from coforobo.packed_ccd import PACKED
 from coforobo.physics import Worlds, backend, device_name
 
@@ -21,7 +22,7 @@ FIXES = {
     'collision_convex': '69bb4732c02185d35de5deae7080ccf0ba0c615619f6279912ca5ef195e55412',
     'collision_flex': 'f0539378641be8e9ff5ea0f771119ca84e084b2d23499a24a95cfdfd77d41d8c',
 }
-OBS = 45+45+66+45+14
+OBS = 45+45+66+45+14+SCENE_DIM+COFFEE_DIM
 SCALE = .10  # radians per node at unit policy output, before servo limits
 if os.environ.get('COFOROBO_CCD_PACKED')=='1':
     FIXES.update(PACKED)
@@ -54,11 +55,11 @@ def indices(model):
     return [model.actuator(name).id for name in names]
 
 
-def observation(q,dq,touch,previous,pose):
+def observation(q,dq,touch,previous,pose,scene,coffee):
     pose = pose.reshape(-1,2,7)
     quat = pose[:,:,3:]
     canonical = torch.cat((pose[:,:,:3],torch.where(quat[:,:,:1]<0,-quat,quat)),2)
-    return torch.cat((q,dq*.1,touch.flatten(1)*.1,previous,canonical.flatten(1)),1)
+    return torch.cat((q,dq*.1,touch.flatten(1)*.1,previous,canonical.flatten(1),scene,coffee),1)
 
 
 class ActorCritic(nn.Module):
@@ -106,6 +107,10 @@ class Reach:
         self.bias = w.wp.to_torch(sim.wp_data.qfrc_bias)
         self.n = n
         self.dev = w.qpos.device
+        self.station = StationGeometry(m,self.dev)
+        # Reach ends before dosing. Reuse the physical reset state; later skills
+        # must refresh these channels from each world's evolving material.
+        self.coffee = w.qpos.new_tensor(coffee_state(bed)).expand(n,-1)
         def ids(x):
             return torch.as_tensor(x,dtype=torch.long,device=self.dev)
         self.amo = ids(indices(m))
@@ -164,8 +169,10 @@ class Reach:
         return self.observe()
 
     def observe(self):
+        pose = self.w.qpos[:,-14:]
+        scene = self.station.features(pose,self.w.qpos[:,self.station.travel])
         return observation(self.w.qpos[:,self.pos][:,self.sdk],self.w.qvel[:,self.vel][:,self.sdk],
-                           self.touch,self.prev,self.w.qpos[:,-14:])
+                           self.touch,self.prev,pose,scene,self.coffee)
 
     def gap(self):
         return (self.xyz[:,self.palm]-self.geom[:,self.handle]).norm(dim=1)

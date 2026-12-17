@@ -2,6 +2,10 @@
 
 `coforobo-teacher-v5` is an independent MLP with a 36-channel AMO interface, not Ψ₀. The implemented skill is **approach only**, with a fixed pelvis, 28 active hand/arm channels, held head/legs and no moving material. The last eight channels are masked, not used as joint angles. Reward is progress of the left hand mount toward the handle minus tool motion and action penalties. `evaluate` measures that proxy, **not grasp success or full-cycle physical success**. Free-base WBC, evolving coffee, full audit and the later curriculum in [the plan](../journal/2026-12-17-teacher-v5.md) are not implemented by this pilot.
 
+## Teacher-only inputs (h2-fixed-reach-v2)
+
+272 channels: 215 original + 32 station geometry + 25 material. The two fork rails, chute target, button travel, mat, grinder orientation and tool offsets use scene transforms, not a phase label. The reach pilot caches the empty bed; dynamic coffee requires per-world refresh in later skills. Rebuild BC samples and weights for v2; v1 checkpoints are not interchangeable. The measurements below were taken with v1.
+
 ## Run
 
 **Modal PPO and evaluation are fixed at 2048 worlds per L4.** Only diagnostic jobs accept other sizes. The default Teacher v5 image uses packed CCD; other apps retain their own defaults. Build each missing overlay once from the repository root:

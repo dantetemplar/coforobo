@@ -6,6 +6,7 @@ from pathlib import Path
 import torch
 
 from coforobo.expert.v5 import OBS, ActorCritic, observation, ticks
+from coforobo.expert.v5_scene import COFFEE_DIM, SCENE_DIM, StationGeometry, coffee_state
 from coforobo.expert.v5_train import advantages, finish_update, load, log_prob, save, update_policy
 
 
@@ -24,11 +25,41 @@ class TeacherV5Test(unittest.TestCase):
         q = torch.zeros(4,45)
         pose = torch.randn(4,2,7)
         def inputs():
-            return observation(q,q,torch.zeros(4,66),q,pose)
+            return observation(q,q,torch.zeros(4,66),q,pose,torch.zeros(4,SCENE_DIM),torch.zeros(4,COFFEE_DIM))
         x = inputs()
         pose[:,:,3:].neg_()
         self.assertEqual(x.shape,(4,OBS))
         torch.testing.assert_close(x,inputs())
+
+    def test_station_and_material(self):
+        import mujoco as mj
+        import numpy as np
+
+        from coforobo.env.bare import BareStation
+        m,bed = BareStation.draw(4217).build(fixed=True)
+        station = StationGeometry(m,'cpu')
+        data = mj.MjData(m)
+        data.qpos[station.travel] = .003
+        mj.mj_forward(m,data)
+        poses = torch.tensor(data.qpos[-14:],dtype=torch.float32).repeat(2,1)
+        poses[1,0] += .02
+        x = station.features(poses,torch.tensor([.003,.003]))
+        self.assertEqual(x.shape,(2,SCENE_DIM))
+        for i,k in ((0,'fork'),(3,'fork_b'),(9,'mat'),(12,'cap')):
+            np.testing.assert_allclose(x[0,i:i+3],data.geom(k).xpos,atol=1e-6)
+        np.testing.assert_allclose(x[0,6:9],data.site('dose_target').xpos,atol=1e-6)
+        self.assertAlmostEqual(float(x[0,20]-x[1,20]),.02,places=6)
+        self.assertFalse(coffee_state(bed).any())
+        bed.fill = 1.
+        bed.h.fill(bed.capacity/len(bed.h))
+        bed.update_heights()
+        bed.bound = True
+        bed.depth[:] = .002
+        c = coffee_state(bed)
+        self.assertEqual(len(c),COFFEE_DIM)
+        self.assertAlmostEqual(c[0],18.)
+        self.assertTrue((c[8:15]>0).all())
+        np.testing.assert_allclose(c[15:22],bed.h[0]*1000-2,atol=1e-5)
 
     def test_timeout_bootstrap(self):
         advantage = advantages(torch.zeros(2,1),torch.ones(2,1),torch.ones(1))

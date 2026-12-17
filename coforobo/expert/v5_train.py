@@ -13,7 +13,7 @@ import torch
 
 from coforobo.expert.v5 import FIXES, OBS, ActorCritic, Reach, ticks, verify_runtime
 
-TASK = 'h2-fixed-reach-v1'
+TASK = 'h2-fixed-reach-v2'
 
 
 def save(root,net,optimizer,stage,update,metadata,commit):

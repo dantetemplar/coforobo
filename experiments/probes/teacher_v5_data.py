@@ -11,6 +11,7 @@ import torch
 
 from coforobo.env.bare import BareStation
 from coforobo.expert.v5 import SCALE, indices, observation
+from coforobo.expert.v5_scene import StationGeometry, coffee_state
 from experiments.probes.coffee300 import validate_result
 
 
@@ -36,7 +37,17 @@ def prepare(episodes: list[Path],out: Path):
             raise ValueError('Incomplete 3 s reach prefix')
         state = cols['observation.state']
         prev = state[:,221:]
-        x = observation(state[:,:45],state[:,45:90],state[:,155:221],prev,cols['privileged.object_pose'])
+        model,bed = BareStation.from_record(info['domain']).build()
+        station = StationGeometry(model,'cpu')
+        with np.load(path/'render.npz') as render:
+            if np.any(render['dose'][:len(table)]) or not np.allclose(
+                    render['fields'][:len(table)],bed.surface(),rtol=0,atol=1e-8):
+                raise ValueError('Reach BC expects an empty basket before dosing')
+            travel = torch.tensor(render['qpos'][:len(table),station.travel],dtype=torch.float32)
+        objects = cols['privileged.object_pose']
+        scene = station.features(objects,travel)
+        coffee = torch.from_numpy(coffee_state(bed)).expand(len(table),-1)
+        x = observation(state[:,:45],state[:,45:90],state[:,155:221],prev,objects,scene,coffee)
         # Only the future command label is interpolated: interval 0..32 ms inclusive.
         targets = cols['action'].view(-1,10,45)
         end = targets[:,3].lerp(targets[:,4],.2)
