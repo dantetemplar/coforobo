@@ -1,0 +1,559 @@
+"""Teacher v5 free-cycle trainer, v2: learnable PPO, adaptive curriculum, honest evaluation.
+
+Changes against cycle_train (v1, free-cycle-01), each tied to a measured failure:
+
+* v1 trained the actor at lr 1e-6 under a 25x imitation term with sigma 0.01:
+  PPO could not move the policy. v2: actor lr 3e-5..3e-4 adapted to a KL
+  target, sigma 0.1-0.2, imitation weight annealed to zero (BC mode only),
+  critic warm-up on a frozen BC actor.
+* v1 spent ~40% of compute on 1800-decision parking trials that never
+  survived. v2: 240-decision autonomous trials with early stop.
+* v1 rewarded survival but almost not stage completion. v2 adds one-time
+  milestone bonuses (latched per episode; states already reached at reset
+  earn nothing) and a small time cost.
+* v1 sampled the 14 reset strata uniformly. v2 samples them by a per-stratum
+  success estimate (more weight on failing and borderline strata).
+* v1 trained RL on one fixed tool layout. v2 randomizes portafilter and
+  tamper XY/yaw on parking resets with a ramped amplitude.
+* v1 BC targets were pre-IK nominal commands. v2 BC uses motor-aligned targets
+  (cycle_labels.align) and input-noise augmentation, from every provided bank.
+
+Evaluation is deterministic, from parking, with a fixed RNG stream for the
+tool layout, identical between runs and checkpoints. Events in mid-cycle reset
+windows are reported separately and never counted as autonomous completions.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import time
+import uuid
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+import warp as wp
+
+from coforobo.expert.cycle_bed import matrix
+from coforobo.expert.cycle_env import SKILLS, Cycle
+from coforobo.expert.cycle_train import Bank, Policy, imitation, load_bank
+from coforobo.expert.v5_train import log_prob
+from coforobo.policy.pickup_bc import park
+
+TASK = 'h2-free-cycle-amo36-v2'
+STRATA = ('from_park',)+SKILLS  # SKILLS already ends with the bank stratum 'park'
+EVENTS = ('reach','touch','grip','picked','seated','filled','returned','bound','tamped','released')
+# One-time milestone bonuses, in potential units (the full-cycle potential spans ~0..50).
+BONUS = dict(reach=1.,touch=1.,grip=3.,picked=6.,seated=4.,filled=4.,returned=4.,bound=4.,tamped=4.,released=4.)
+EVAL_SEED = 600613
+
+
+@dataclass
+class Config:
+    bc: bool = True
+    bc_updates: int = 3000
+    bc_noise: float = .05           # input-noise augmentation in normalized units
+    bc_weight: float = 1.           # imitation coefficient at the first actor update
+    bc_anneal: int = 40             # updates until the imitation term reaches zero
+    critic_warmup: int = 3          # updates with a frozen actor (BC mode only)
+    lr_actor: float = 5e-5
+    lr_critic: float = 3e-4
+    lr_std: float = 1e-3
+    log_std0: float = -2.3          # sigma 0.1 command units = 0.01 rad per decision
+    target_kl: float = .015
+    gamma: float = .995
+    lam: float = .95
+    horizon: int = 60               # decisions per mixed-strata window (2 s)
+    trial: int = 240                # decisions per autonomous trial from parking (8 s)
+    trial_every: int = 5
+    time_cost: float = .01
+    fail_cost: float = 8.
+    tool_xy: float = .03            # max portafilter/tamper shift at full curriculum level
+    tool_yaw: float = math.radians(12.)
+    ramp: int = 30                  # updates to reach the full layout amplitude
+    eval_steps: int = 330           # 11 s from parking (the demonstrator lifts at ~7-11 s)
+    eval_xy: float = .02
+    eval_yaw: float = math.radians(8.)
+
+
+def quat_mul(a,b):
+    aw,ax,ay,az = a.unbind(-1)
+    bw,bx,by,bz = b.unbind(-1)
+    return torch.stack((aw*bw-ax*bx-ay*by-az*bz,aw*bx+ax*bw+ay*bz-az*by,
+                        aw*by-ax*bz+ay*bw+az*bx,aw*bz+ax*by-ay*bx+az*bw),-1)
+
+
+class Cycle2(Cycle):
+    """Mixed parking/bank resets, tool layout randomization and milestone bonuses."""
+
+    def __init__(self,n,seed,cfg: Config):
+        super().__init__(n,seed)
+        self.cfg = cfg
+        m = self.m
+        q = park(m)
+        q[m.joint('head_pitch_joint').qposadr.item()] = .82
+        self.park_q = self.w.qpos.new_tensor(q)
+        self.latched = torch.zeros(n,len(EVENTS),dtype=torch.bool,device=self.dev)
+        self.bonus = self.w.qpos.new_tensor([BONUS[k] for k in EVENTS])
+        self.cap_geom = m.geom('cap').id
+
+    def parking_state(self):
+        """The demonstrator's tick-0 state: parked robot, tools at rest, empty basket."""
+        n,w,b = self.n,self.w,self.bed
+        w.sim.reset()
+        w.qpos.copy_(self.park_q.expand(n,-1))
+        w.qvel.zero_()
+        w.sim.forward()
+        basket = w.qpos[:,-14:-7]
+        def z(*shape,dtype=torch.float32):
+            return torch.zeros(n,*shape,device=self.dev,dtype=dtype)
+        return dict(qpos=w.qpos.clone(),qvel=z(w.qvel.shape[1]),warm=z(self.warm.shape[1]),
+                    ctrl=self.home.expand(n,-1).clone(),prev=self.home.expand(n,-1).clone(),
+                    status=z(6),touch=z(66),loads=z(20),coffee=z(25),
+                    h=torch.zeros_like(b.h),depth=torch.zeros_like(b.depth),lost=torch.zeros_like(b.lost),
+                    vel=torch.zeros_like(b.vel),omega=torch.zeros_like(b.omega),
+                    last=basket[:,:3].double(),rotation=matrix(basket[:,3:7].double()),
+                    packets=z(64,7,dtype=torch.float64),air=z(),tick=z())
+
+    def reset_mixed(self,s,park_mask,level,randomize):
+        """Bank rows restore their physical snapshot; parking rows get a randomized layout.
+
+        level in [0,1] scales the tool layout amplitude. Only rigid moves of
+        resting tools before any contact; no object is moved after reset.
+        """
+        w,n = self.w,self.n
+        w.sim.reset()
+        for out,k in ((w.qpos,'qpos'),(w.qvel,'qvel'),(self.warm,'warm'),(self.prev,'prev'),
+                      (w.ctrl,'ctrl'),(self.status,'status'),(self.touch,'touch'),(self.contacts.loads[:,:20],'loads')):
+            out.copy_(s[k])
+        self.contacts.loads[:,20].zero_()
+        self.bad.zero_()
+        self.invalid.zero_()
+        self.peak.zero_()
+        self.bed.reset(s)
+        self.pressed.copy_(self.bed.bound & (self.contacts.loads[:,13:20].sum(1)>50))
+        self.released.copy_(self.bed.bound & (self.contacts.loads[:,13:20].sum(1)<.5))
+        self.speed.zero_()
+        self.applied.zero_()
+        # Bumpless transfer for bank rows (same as v1); tick-0 rows keep prev.
+        w.sim.forward()
+        ids = self.arms
+        v = w.qvel[:,self.vel[ids]]
+        eq = w.ctrl[:,ids]-(self.bias[:,self.vel[ids]]+self.kv[ids]*v)/self.kp[ids]
+        self.prev[:,ids] = torch.where(s['tick'][:,None]>0,eq.clamp(self.lo[ids],self.hi[ids]),self.prev[:,ids])
+        self.speed[:,ids] = (v*.001).clamp(-.0039,.0039)
+        noise = torch.rand(n,device=self.dev)
+        strength = randomize*(noise>=.2).float()
+        self.tamper_mass.copy_(self.mass0)
+        self.tamper_inertia.copy_(self.inertia0)
+        self.frict.copy_(self.frict0)
+        self.frict[:,:,0] *= 1+strength[:,None]*torch.empty_like(self.frict[:,:,0]).uniform_(-.3,.3)
+        self.ref.copy_(w.qpos.new_tensor(self.m.qpos0[-14:]))
+        pk = park_mask.float()
+        amp = strength*pk*level
+        factor = 1+amp*torch.empty_like(amp).uniform_(-.15,.15)
+        self.tamper_mass.mul_(factor)
+        self.tamper_inertia.mul_(factor[:,None])
+        for j in (w.qpos.shape[1]-14,w.qpos.shape[1]-7):
+            w.qpos[:,j:j+2] += amp[:,None]*w.qpos.new_empty(n,2).uniform_(-self.cfg.tool_xy,self.cfg.tool_xy)
+            yaw = amp*w.qpos.new_empty(n).uniform_(-self.cfg.tool_yaw,self.cfg.tool_yaw)
+            turn = torch.stack((torch.cos(yaw/2),torch.zeros_like(yaw),torch.zeros_like(yaw),torch.sin(yaw/2)),1)
+            q = quat_mul(turn,w.qpos[:,j+3:j+7])
+            w.qpos[:,j+3:j+7] = q/q.norm(dim=1,keepdim=True)
+        self.ref.copy_(torch.where(park_mask[:,None],w.qpos[:,-14:],self.ref))
+        w.qpos[:,self.pos[17:]] += (amp*.5)[:,None]*torch.randn_like(w.ctrl[:,17:])*.005
+        if park_mask.any():
+            # The basket rotation/position history of the material model follows the moved tool.
+            basket = w.qpos[:,-14:-7]
+            self.bed.last.copy_(torch.where(park_mask[:,None],basket[:,:3].double(),self.bed.last))
+            self.bed.rot.copy_(torch.where(park_mask[:,None,None],matrix(basket[:,3:7].double()),self.bed.rot))
+        self.push = w.qpos.new_zeros(n,3)
+        self.push[:,:2] = w.qpos.new_empty(n,2).uniform_(-2.,2.)*strength[:,None]*(noise[:,None]>.7)
+        self.push_at = torch.randint(0,20,(n,),device=self.dev)
+        self.delay = (torch.rand(n,device=self.dev)<strength*.2)[:,None]
+        self.last = w.qpos.new_zeros(n,36)
+        self.count = 0
+        self.ms = 0
+        w.xfrc_applied.zero_()
+        w.sim.forward()
+        self.pose.copy_(w.qpos[:,-14:-7])
+        self.potential = self.progress()
+        # States already reached at the reset earn no bonus in this episode.
+        self.latched.copy_(self.events())
+        return self.observe()
+
+    def events(self):
+        loads = self.contacts.loads
+        reach = (self.xyz[:,self.left]-self.geom[:,self.handle]).norm(dim=1)<.04
+        touch = loads[:,:3].amax(1)>.2
+        grip = loads[:,:3].amin(1)>.5
+        st = self.status
+        pos = self.pose[:,:3]
+        level = 1-2*(self.pose[:,4:6]**2).sum(1)>=math.cos(math.radians(3.))
+        seated = (st[:,0]>0)&grip&level&((pos-self.chute).norm(dim=1)<.006)&(loads[:,3:5].sum(1)>.25)
+        return torch.stack((reach,touch,grip,st[:,0]>0,seated,st[:,2]>=3500,st[:,4]>0,
+                            self.bed.bound,self.pressed,self.released),1)
+
+    def step2(self,a):
+        was = self.bad.clone()
+        obs,r,done = self.step(a)
+        now = self.events()&~was[:,None]&~self.bad[:,None]
+        new = now&~self.latched
+        self.latched |= now
+        cfg = self.cfg
+        # v1 reward minus its own failure value, plus explicit costs and bonuses.
+        r = torch.where(self.bad&~was,-cfg.fail_cost,torch.where(was,0.,r-cfg.time_cost+(new.float()@self.bonus)))
+        return obs,r,done,new
+
+
+class Curriculum:
+    """Per-stratum success EMA -> sampling weights. Logged every update."""
+
+    def __init__(self,names,available):
+        self.names = list(names)
+        self.available = np.asarray(available,dtype=bool)
+        self.success = np.full(len(names),.5)
+        self.seen = np.zeros(len(names),dtype=np.int64)
+
+    def weights(self):
+        s = self.success
+        w = (.2+(1-s)+2*s*(1-s))*self.available
+        return w/w.sum()
+
+    def allocate(self,n,gen):
+        counts = np.floor(self.weights()*n).astype(int)
+        left = n-counts.sum()
+        if left:
+            extra = gen.choice(len(counts),size=left,p=self.weights())
+            np.add.at(counts,extra,1)
+        return counts
+
+    def update(self,strata,success):
+        for i in range(len(self.names)):
+            mask = strata==i
+            if mask.any():
+                rate = float(success[mask].mean())
+                k = int(mask.sum())
+                alpha = min(.5,k/400)
+                self.success[i] = (1-alpha)*self.success[i]+alpha*rate
+                self.seen[i] += k
+
+
+class Starts:
+    """Parking (synthetic, tick 0) plus physical bank rows for the domain scene."""
+
+    def __init__(self,env: Cycle2,bank: Bank | None):
+        self.env,self.bank = env,bank
+        self.park = env.parking_state()
+        self.available = [True]+[bank is not None]*len(SKILLS)
+
+    def sample(self,counts):
+        env = self.env
+        strata = torch.as_tensor(np.repeat(np.arange(len(counts)),counts),device=env.dev)
+        strata = strata[torch.randperm(env.n,device=env.dev)]
+        s = {k:v.clone() for k,v in self.park.items()}
+        if self.bank is not None:
+            rows = torch.zeros(env.n,dtype=torch.long,device=env.dev)
+            for i,ids in enumerate(self.bank.ids):
+                mask = strata==i+1
+                k = int(mask.sum())
+                if k:
+                    rows[mask] = ids[torch.randint(len(ids),(k,),device=ids.device)]
+            take = strata>0
+            for k,v in self.bank.data.items():
+                if k in s:
+                    s[k][take] = v[rows[take]].to(s[k].dtype)
+        return s,strata
+
+
+def gae(reward,value,terminal,following,gamma,lam):
+    adv = torch.empty_like(reward)
+    carry = torch.zeros_like(following)
+    for t in reversed(range(len(reward))):
+        carry = reward[t]-value[t]+gamma*(~terminal[t])*(following+lam*carry)
+        adv[t] = carry
+        following = value[t]
+    return adv
+
+
+@torch.no_grad()
+def rollout(env: Cycle2,starts: Starts,net,counts,steps,level,cfg,explore=True,randomize=1.):
+    s,strata = starts.sample(counts)
+    x = env.reset_mixed(s,strata==0,level,randomize)
+    phi0 = env.potential.clone()
+    rows = []
+    total = x.new_zeros(env.n)
+    gained = torch.zeros(env.n,len(EVENTS),dtype=torch.bool,device=env.dev)
+    for i in range(steps):
+        mu,value = net(x)
+        a = mu+net.log_std.exp()*torch.randn_like(mu) if explore else mu
+        valid = ~env.bad
+        nxt,r,done,new = env.step2(a)
+        total += r
+        gained |= new
+        if explore:
+            rows.append((x,a,log_prob(mu,net.log_std,a),value,r,done,valid))
+        x = nxt
+        if i%6==5 and done.all().item():
+            break
+    env.check()
+    if not total.isfinite().all() or not x.isfinite().all():
+        raise FloatingPointError('Nonfinite training data')
+    alive = ~env.bad
+    progress = env.potential-phi0
+    success = alive&((progress>=.5)|gained.any(1))
+    info = dict(steps=i+1,alive=alive,success=success,gained=gained,strata=strata,
+                return_mean=total.mean().item(),reached=env.latched.clone())
+    if not explore:
+        return None,info
+    obs,act,old,value,reward,terminal,valid = (torch.stack(p) for p in zip(*rows,strict=True))
+    adv = gae(reward,value,terminal,net(x)[1],cfg.gamma,cfg.lam)
+    info['transitions'] = int(valid.sum())
+    return (obs[valid],act[valid],old[valid],(value+adv)[valid],adv[valid]),info
+
+
+def learn(batch,net,opt,bank,bc_coef,cfg,actor_on):
+    x,a,old,returns,adv = batch
+    if len(adv)<2:
+        raise RuntimeError('No valid transitions')
+    adv = (adv-adv.mean())/(adv.std()+1e-8)
+    kls,clip = [],[]
+    epochs = 0
+    for _ in range(4):
+        for ix in torch.randperm(len(x),device=x.device).split(8192):
+            mu,v = net(x[ix])
+            logratio = log_prob(mu,net.log_std,a[ix])-old[ix]
+            ratio = logratio.exp()
+            obj = torch.minimum(ratio*adv[ix],ratio.clamp(.8,1.2)*adv[ix])
+            kls.append(((ratio-1)-logratio).mean().detach())
+            clip.append(((ratio-1).abs()>.2).float().mean().detach())
+            loss = .5*(v-returns[ix]).square().mean()
+            if actor_on:
+                loss = loss-obj.mean()-.0005*net.log_std.sum()
+                if bc_coef>0:
+                    loss = loss+bc_coef*imitation(net,bank,1024)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(),1.,error_if_nonfinite=True)
+            opt.step()
+            with torch.no_grad():
+                net.log_std.clamp_(-3.5,-.7)
+        epochs += 1
+        kl = torch.stack(kls[-max(1,len(kls)//epochs):]).mean().item()
+        if not np.isfinite(kl):
+            raise FloatingPointError('Nonfinite KL')
+        if actor_on and kl>2*cfg.target_kl:
+            break
+    return dict(kl=kl,clip=torch.stack(clip).mean().item(),epochs=epochs)
+
+
+def clone(net,bank,cfg):
+    net.mean.copy_(bank.x.mean(0))
+    net.scale.copy_(bank.x.std(0).clamp_min(.02))
+    opt = torch.optim.AdamW(net.actor.parameters(),lr=5e-4,fused=True)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt,cfg.bc_updates)
+    for _ in range(cfg.bc_updates):
+        ids = torch.randint(len(bank.x),(1024,),device=bank.x.device)
+        x = bank.x[ids]
+        x = x+cfg.bc_noise*net.scale*torch.randn_like(x)
+        mu,_ = net(x)
+        loss = (mu[:,:28]-bank.y[ids]).square().mean()
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(net.actor.parameters(),1.,error_if_nonfinite=True)
+        opt.step()
+        sched.step()
+    with torch.no_grad():
+        return (net(bank.x)[0][:,:28]-bank.y).square().mean().item()
+
+
+@torch.no_grad()
+def evaluate(env,starts,net,cfg):
+    """Deterministic, from parking, fixed tool layouts (same RNG stream every call)."""
+    state = torch.cuda.get_rng_state()
+    cpu = torch.get_rng_state()
+    torch.manual_seed(EVAL_SEED)
+    saved = (env.cfg.tool_xy,env.cfg.tool_yaw)
+    env.cfg.tool_xy,env.cfg.tool_yaw = cfg.eval_xy,cfg.eval_yaw
+    try:
+        counts = np.zeros(len(STRATA),dtype=int)
+        counts[0] = env.n
+        _,info = rollout(env,starts,net,counts,cfg.eval_steps,1.,cfg,explore=False,randomize=1.)
+    finally:
+        env.cfg.tool_xy,env.cfg.tool_yaw = saved
+        torch.cuda.set_rng_state(state)
+        torch.set_rng_state(cpu)
+    reached = info['reached'].float().mean(0).tolist()
+    return dict(worlds=env.n,decisions=info['steps'],alive=float(info['alive'].float().mean()),
+                rates=dict(zip(EVENTS,reached,strict=True)),return_mean=info['return_mean'])
+
+
+def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=4217,qualify=True,
+          label=''):
+    start = time.monotonic()
+    deadline = start+seconds
+    if not 60<=seconds<=6000 or worlds!=2048:
+        raise ValueError('Invalid budget')
+    loaded = [load_bank(raw) for raw in banks]
+    domain = loaded[0][0] if loaded else 17980019
+    digest = hashlib.sha256(b''.join(hashlib.sha256(b).digest() for b in banks)).hexdigest()
+    folder = root/uuid.uuid4().hex
+    folder.mkdir(parents=True,exist_ok=False)
+    if cfg.bc and not loaded:
+        raise ValueError('BC mode requires at least one bank')
+    wp.init()
+    stream = torch.cuda.Stream()
+    torch.manual_seed(seed)
+    gen = np.random.default_rng(seed)
+    with torch.cuda.stream(stream),wp.ScopedStream(wp.stream_from_torch(stream)):
+        env = Cycle2(worlds,domain,cfg)
+        bank = None
+        seeds = []
+        if loaded:
+            from coforobo_h2 import drives
+
+            from coforobo.env.bare import BareStation
+            from coforobo.expert.v5_scene import StationGeometry
+            from experiments.probes.cycle_labels import align
+            for k,(key,data,bins) in enumerate(loaded):
+                if key in seeds or key==17980086:
+                    raise ValueError('Repeated scene or evaluation leakage')
+                seeds.append(key)
+                model,_ = BareStation.draw(key).build()
+                drives.apply(model)
+                if 'motor_goal' not in data:
+                    data['motor_goal'] = align(model,data)
+                part = Bank(env,data,bins,None if k==0 else StationGeometry(model,env.dev))
+                if bank is None:
+                    bank = part
+                else:
+                    # Extra scenes: supervised rows only. Never restore their contact states here.
+                    bank.x = torch.cat((bank.x,part.x))
+                    bank.y = torch.cat((bank.y,part.y))
+        starts = Starts(env,bank)
+        net = Policy().cuda()
+        with torch.no_grad():
+            net.log_std.fill_(cfg.log_std0)
+        mse = None
+        if cfg.bc:
+            mse = clone(net,bank,cfg)
+        else:
+            # Observation statistics only (no action labels): bank states if any, else parking rollouts.
+            if bank is not None:
+                xs = bank.x
+            else:
+                xs = []
+                for _ in range(3):
+                    counts = np.zeros(len(STRATA),dtype=int)
+                    counts[0] = env.n
+                    s,strata = starts.sample(counts)
+                    x = env.reset_mixed(s,strata==0,1.,1.)
+                    for _ in range(20):
+                        x,_,_,_ = env.step2(.3*torch.randn(env.n,36,device=env.dev))
+                        xs.append(x)
+                xs = torch.cat(xs)
+            net.mean.copy_(xs.mean(0))
+            net.scale.copy_(xs.std(0).clamp_min(.02))
+        opt = torch.optim.AdamW([{'params':net.actor.parameters(),'lr':cfg.lr_actor},
+                                 {'params':net.critic.parameters(),'lr':cfg.lr_critic},
+                                 {'params':[net.log_std],'lr':cfg.lr_std}],fused=True,weight_decay=0.)
+        lr = cfg.lr_actor
+
+        def save(update):
+            path = folder/f'update-{update:05}.pt'
+            tmp = folder/'latest.tmp'
+            torch.save(dict(task=TASK,update=update,net=net.state_dict(),optimizer=opt.state_dict(),mse=mse,
+                            digest=digest,runtime=env.runtime,domain=domain,bc_seeds=seeds,worlds=worlds,
+                            seed=seed,config=asdict(cfg)),tmp)
+            tmp.replace(path)
+            commit()
+            print('CHECKPOINT',path,flush=True)
+            return str(path)
+
+        def log(row):
+            row['seconds'] = round(time.monotonic()-start,2)
+            with (folder/'metrics.jsonl').open('a') as f:
+                print(json.dumps(row,allow_nan=False),file=f)
+            print('METRIC',json.dumps(row),flush=True)
+
+        curriculum = Curriculum(STRATA,starts.available)
+        log(dict(task=TASK,label=label,run=folder.name,domain=domain,bc_seeds=seeds,worlds=worlds,bc_mse=mse,
+                 bc_rows=0 if bank is None else len(bank.x),config=asdict(cfg),
+                 strata=[n for n,a in zip(STRATA,starts.available,strict=True) if a]))
+        t_eval = time.monotonic()
+        before = evaluate(env,starts,net,cfg)
+        t_eval = time.monotonic()-t_eval
+        log(dict(evaluation='initial',update=0,eval_s=round(t_eval,1),**before))
+        last = save(0)
+        # Always leave time for the paired final evaluation (and the audit when requested).
+        reserve = 1.3*t_eval+(240 if qualify else 30)
+        slowest = 0.
+        update = 0
+        transitions = 0
+        while True:
+            now = time.monotonic()
+            if now+1.3*slowest+reserve>=deadline:
+                break
+            update += 1
+            tick = now
+            torch.manual_seed(seed+update)
+            level = min(1.,.25+.75*update/cfg.ramp)
+            trial = update%cfg.trial_every==0
+            if trial:
+                counts = np.zeros(len(STRATA),dtype=int)
+                counts[0] = env.n
+                steps = cfg.trial
+            else:
+                counts = curriculum.allocate(env.n,gen)
+                steps = cfg.horizon
+            batch,info = rollout(env,starts,net,counts,steps,level,cfg)
+            actor_on = not (cfg.bc and update<=cfg.critic_warmup)
+            k = update-(cfg.critic_warmup if cfg.bc else 0)
+            bc_coef = cfg.bc_weight*max(0.,1-k/cfg.bc_anneal) if cfg.bc else 0.
+            for g in opt.param_groups[:1]+opt.param_groups[2:]:
+                g['lr'] = (lr if g is opt.param_groups[0] else cfg.lr_std) if actor_on else 0.
+            stats = learn(batch,net,opt,bank,bc_coef,cfg,actor_on)
+            if actor_on:
+                if stats['kl']>2*cfg.target_kl:
+                    lr = max(1e-5,lr/1.3)
+                elif stats['kl']<cfg.target_kl/2:
+                    lr = min(3e-4,lr*1.1)
+            strata = info['strata'].cpu().numpy()
+            success = info['success'].cpu().numpy()
+            if not trial:
+                curriculum.update(strata,success)
+            transitions += info['transitions']
+            elapsed = time.monotonic()-tick
+            slowest = max(slowest,elapsed)
+            by = {}
+            for i,name in enumerate(STRATA):
+                mask = strata==i
+                if mask.any():
+                    by[name] = dict(n=int(mask.sum()),alive=round(float(info['alive'].cpu().numpy()[mask].mean()),3),
+                                    success=round(float(success[mask].mean()),3))
+            gained = info['gained'].float().sum(0).tolist()
+            log(dict(update=update,trial=trial,iteration_s=round(elapsed,2),steps=info['steps'],level=round(level,3),
+                     lr=lr,sigma=float(net.log_std.exp().mean()),bc_coef=bc_coef,actor=actor_on,
+                     return_mean=info['return_mean'],transitions=info['transitions'],**stats,
+                     events=dict(zip(EVENTS,gained,strict=True)),by_start=by,
+                     weights=dict(zip(STRATA,np.round(curriculum.weights(),3).tolist(),strict=True))))
+            if update%5==0:
+                last = save(update)
+        if update%5:
+            last = save(update)
+        after = evaluate(env,starts,net,cfg)
+        log(dict(evaluation='final',update=update,**after))
+        report = dict(task=TASK,label=label,run=folder.name,checkpoint=last,updates=update,transitions=transitions,
+                      initial=before,final=after,bc_mse=mse,bc_seeds=seeds,certified=False,
+                      elapsed_s=time.monotonic()-start)
+        if qualify and deadline-time.monotonic()>30:
+            from coforobo.expert.cycle_audit import audit
+            judge = audit(net,17980086,deadline)
+            report.update(audit=judge,certified=judge['physical'],elapsed_s=time.monotonic()-start)
+            log(dict(audit=judge))
+        (folder/'result.json').write_text(json.dumps(report,indent=2))
+        commit()
+        return report
+

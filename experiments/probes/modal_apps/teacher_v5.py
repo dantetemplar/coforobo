@@ -25,8 +25,8 @@ if modal.is_local():
         if hashlib.sha256((overlay/file).read_bytes()).hexdigest() not in expected:
             raise ValueError('Teacher v5 requires --normals --stop guarded --flat')
     image = collision_runtime(stock_runtime,overlay)
-image = (image.env({'PYOPENGL_PLATFORM':'egl','MKL_NUM_THREADS':'1'})
-         .add_local_file('experiments/probes/modal_apps/warp_runtime.py','/app/experiments/probes/modal_apps/warp_runtime.py')
+image = (image.pip_install('greenlet==3.2.4').env({'PYOPENGL_PLATFORM':'egl','MKL_NUM_THREADS':'1'})
+         .add_local_dir('experiments','/app/experiments',ignore=['**/__pycache__/**','**/*.mp4','**/*.png','**/*.jpg'])
          .add_local_dir('coforobo','/app/coforobo',ignore=['**/__pycache__/**'])
          .add_local_dir('h2/src','/app/h2/src',ignore=['**/__pycache__/**'])
          .add_local_dir('data/equipment','/app/data/equipment'))
@@ -167,15 +167,80 @@ def cycle(banks: list[bytes],budget_s: int=2400,checkpoint: str=''):
     return result
 
 
+@gpu_job(3600)
+def starts(ids: list[int]):
+    """Audited scripted integrations -> reset banks with motor-aligned BC targets.
+
+    Writes /runs/banks/starts/<seed>.npz (original) and /runs/banks/aligned/<seed>.npz.
+    A seed whose scripted prefix fails the physical audit yields no bank.
+    """
+    import shutil
+    import tempfile
+    setup()
+    from experiments.probes.cycle_labels import prepare
+    from experiments.probes.v5_starts import build
+    if not ids or any(not 0<=i<1000 for i in ids) or 86 in ids:
+        raise ValueError('Expected train scene ids (never the reserved audit scene 86)')
+    tmp = Path(tempfile.mkdtemp())/'starts'
+    try:
+        build(tmp,ids)
+    except RuntimeError as exc:
+        if 'No valid curriculum bank' not in str(exc):
+            raise
+    volume.reload()
+    raw,aligned = root/'banks'/'starts',root/'banks'/'aligned'
+    raw.mkdir(parents=True,exist_ok=True)
+    aligned.mkdir(parents=True,exist_ok=True)
+    made = []
+    for path in sorted(tmp.glob('*.npz')):
+        if (raw/path.name).exists():
+            continue
+        shutil.copy(path,raw/path.name)
+        prepare(path,aligned/path.name)
+        made.append(path.stem)
+    volume.commit()
+    return dict(requested=[17980000+i for i in ids],banks=made)
+
+
+@app.function(image=image,gpu='L4',cpu=2,memory=16384,volumes={'/warp-cache':kernels,'/runs':volume},
+              retries=0,max_containers=2,scaledown_window=10,timeout=7200)
+def cycle2(mode: str='bc',budget_s: int=3600,label: str='',overrides: str='{}'):
+    """Teacher v5 v2 (coforobo.expert.cycle_ppo). Banks are read from /runs/banks/starts.
+
+    mode: 'bc' (BC warm start + annealed imitation) or 'scratch' (no BC, same curriculum).
+    The soft budget includes setup, both evaluations and the held-out audit.
+    """
+    import dataclasses
+    import time
+    start = time.monotonic()
+    if mode not in ('bc','scratch') or not 300<=budget_s<=6000:
+        raise ValueError('Invalid cycle2 job')
+    setup()
+    from coforobo.expert.cycle_ppo import Config, train
+    volume.reload()
+    paths = sorted((root/'banks'/'starts').glob('*.npz'))
+    # Domain scene first (the bank whose states seed RL), the rest supply BC rows.
+    paths.sort(key=lambda p: (p.stem!='17980019',p.stem))
+    banks = [p.read_bytes() for p in paths]
+    cfg = dataclasses.replace(Config(bc=mode=='bc'),**json.loads(overrides))
+    print('BANKS',[p.stem for p in paths],'CONFIG',dataclasses.asdict(cfg),flush=True)
+    return train(banks,root/'cycle2',volume.commit,cfg,seconds=max(60,budget_s-int(time.monotonic()-start)),
+                 label=label or mode)
+
+
 @app.local_entrypoint()
 def main(action: str='help',worlds: int=WORLDS,steps: int=90,updates: int=10,checkpoint: str='',samples: str='',
-         trace: bool=False,large: bool=False,budget_s: int=300):
+         trace: bool=False,large: bool=False,budget_s: int=300,mode: str='bc',label: str='',overrides: str='{}'):
     if action in ('ppo','evaluate','cycle'):
         check_training_worlds(worlds)
     if action=='help':
         print('Use cycle --samples BANK --budget-s 2400 for free H2. Other actions are fixed-base reach only.')
         return
-    if action=='cycle' and samples:
+    if action=='cycle2':
+        result = cycle2.remote(mode,budget_s,label,overrides)
+    elif action=='starts':
+        result = starts.remote([int(i) for i in samples.split(',')])
+    elif action=='cycle' and samples:
         paths = [Path(p) for p in samples.split(',')]
         result = cycle.remote([p.read_bytes() for p in paths],budget_s,checkpoint)
     elif action=='benchmark':
