@@ -178,6 +178,13 @@ class Config:
     tracker_seat_step: float = .0004    # m per decision
     tracker_seat_lo: float = 1.
     tracker_seat_hi: float = 4.
+    # Grip loop: close the left fingers further (demo closing direction) while the weakest
+    # handle-finger load is below tracker_grip_lo; relax slowly above tracker_grip_hi.
+    tracker_grip: bool = False
+    tracker_grip_lo: float = 1.5
+    tracker_grip_hi: float = 4.
+    tracker_grip_step: float = .003
+    tracker_grip_max: float = .2
     tracker_right: bool = False         # right wrist retarget to the tamper's layout (knob, put back)
     # Servo target: 'demo' = the demonstrator's basket trajectory (CPU MuJoCo); 'nominal' = the basket
     # trajectory of this tracker's own clean nominal-layout rollout in the batched Warp env.
@@ -288,13 +295,14 @@ class TrackerAudit(torch.nn.Module):
                 self.layout += layout(x[:,208:215],self.ref['anchor_r'],self.retarget)
             self.servo = torch.zeros(len(x),7,device=x.device)
             self.dz = torch.zeros(len(x),device=x.device)
+            self.g = torch.zeros(len(x),device=x.device)
             self.scale = torch.ones(36,device=x.device)
             self.scale[14:] = self.cfg.residual_body_scale
         mu,value = self.net(x)
         # Scene features start at 215: fork, fork_b, dose target (221:224), mat, ...
         base = tracker_base(self.ref,self.k,x[:,156:201][:,amo[:28]],self.layout,self.anchor,self.cfg,
                             x[:,201:208],self.servo,x[:,221:224]-self.ref['chute0'],
-                            x[:,OBS+25+3:OBS+25+5].sum(1),self.dz)
+                            x[:,OBS+25+3:OBS+25+5].sum(1),self.dz,x[:,OBS+25:OBS+25+3].amin(1),self.g)
         self.k = self.k+1
         return shape(mu*self.scale+base,self.width),value
 
@@ -367,6 +375,13 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0):
         seat[rest[0]:rest[-1]+1] = 1.
     ws = np.where(np.arange(rows)>=grip_row,1-weight,0.)
     ws_r = 1-weight_r
+    close = goal[grip_row,:7]-goal[max(0,grip_row-40),:7]
+    close = close/max(np.linalg.norm(close),1e-6)
+    hold = loads[:,:3].min(1)>.5
+    held = np.zeros(rows)
+    if hold.any():
+        last = int(np.flatnonzero(hold)[-1])
+        held[grip_row+10:last-10] = 1.
     d.qpos[:] = qpos[0]
     mj.mj_kinematics(model,d)
     site = model.site('dose_target')
@@ -374,7 +389,7 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0):
     return dict(goal=goal,pinv=pinv,wrist=wrist,weight=weight,anchor=qpos[0,-14:-7].copy(),
                 obj=qpos[:,-14:-7].copy(),tick=np.asarray(data['tick'][:rows]),
                 pinv_r=pinv_r,wrist_r=wrist_r,weight_r=weight_r,anchor_r=qpos[0,-7:].copy(),
-                ws=ws,ws_r=ws_r,chute0=chute0,seat=seat)
+                ws=ws,ws_r=ws_r,chute0=chute0,seat=seat,close=close,held=held)
 
 
 def layout(pose,anchor,retarget):
@@ -418,7 +433,8 @@ def foreign_pairs(env,mask,top=8):
     return names.most_common(top)
 
 
-def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None,support=None,dz=None):
+def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None,support=None,dz=None,
+                 grip=None,g=None):
     """Proportional command regulator toward the (retargeted) demonstrator goal of the next row.
 
     With pose and servo (n,7) state: closed-loop correction of the left arm toward the
@@ -441,6 +457,12 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None,
         down = torch.zeros(len(k),6,device=dz.device)
         down[:,2] = dz
         target[:,14:21] += torch.einsum('nij,nj->ni',ref['pinv'][k],down)
+    if cfg.tracker_grip and g is not None and grip is not None:
+        on = ref['held'][now]>0
+        step = torch.where(grip<cfg.tracker_grip_lo,cfg.tracker_grip_step,
+                           torch.where(grip>cfg.tracker_grip_hi,-.25*cfg.tracker_grip_step,0.))
+        g.copy_(torch.where(on,(g+step).clamp(0,cfg.tracker_grip_max),g*.9))
+        target[:,:7] += g[:,None]*ref['close']
     if cfg.tracker_station and station is not None:
         twist = torch.cat((station,torch.zeros_like(station)),1)
         target[:,14:21] += ref['ws'][k][:,None]*torch.einsum('nij,nj->ni',ref['pinv'][k],twist)
@@ -591,6 +613,7 @@ class Cycle2(Cycle):
         self.t_k = torch.zeros(self.n,dtype=torch.long,device=self.dev)
         self.t_servo = torch.zeros(self.n,7,device=self.dev)
         self.t_dz = torch.zeros(self.n,device=self.dev)
+        self.t_g = torch.zeros(self.n,device=self.dev)
         self.t_layout = layout(self.w.qpos[:,-14:-7],self.t_anchor,False)
         self.t_scale = torch.ones(36,device=self.dev)
         self.t_scale[14:] = self.cfg.residual_body_scale
@@ -636,6 +659,7 @@ class Cycle2(Cycle):
         self.t_k.copy_(torch.where(park_mask,0,k))
         self.t_servo.zero_()
         self.t_dz.zero_()
+        self.t_g.zero_()
         shift,R = layout(self.w.qpos[:,-14:-7],self.t_anchor,self.t_retarget)
         pm = park_mask[:,None]
         eye = torch.eye(3,device=self.dev)
@@ -647,7 +671,8 @@ class Cycle2(Cycle):
     def tracker_action(self):
         station = (self.station.xyz[2]-self.t_ref['chute0']).expand(self.n,-1)
         return tracker_base(self.t_ref,self.t_k,self.prev[:,self.amo[:28]],self.t_layout,self.t_anchor,self.cfg,
-                            self.w.qpos[:,-14:-7],self.t_servo,station,self.contacts.loads[:,3:5].sum(1),self.t_dz)
+                            self.w.qpos[:,-14:-7],self.t_servo,station,self.contacts.loads[:,3:5].sum(1),self.t_dz,
+                            self.contacts.loads[:,:3].amin(1),self.t_g)
 
     def set_retarget(self,constants):
         c = constants
