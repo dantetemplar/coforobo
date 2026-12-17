@@ -31,6 +31,27 @@ class Coffee300Test(TestCase):
         with self.assertRaises(ValueError):
             tape(packet,desired)
 
+    def test_benchmark_rejects_partial_or_mismatched_waves(self):
+        from experiments.probes.coffee300 import SEED_START
+        from experiments.probes.coffee_compare import compare
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'waves').mkdir()
+            rows = []
+            for i in range(2):
+                row = dict(seed=SEED_START+i,status='prefix_failed',reason='Interrupted dose')
+                (root/f'case{i}.json').write_text(json.dumps(dict(row,wall_s=3.)))
+                rows.append(row)
+            wave = dict(seconds=4.,count=2,results=rows)
+            (root/'waves/0.json').write_text(json.dumps(wave))
+            with self.assertRaises(ValueError):
+                compare(root,root,[0])
+            result = compare(root,root,[0,1])
+            self.assertEqual(result['native']['seconds'],6.)
+            self.assertEqual(result['warp']['seconds'],4.)
+            self.assertIsNone(result['native']['seconds_per_accepted'])
+            self.assertEqual(result['native']['failures'],{'Interrupted dose':2})
+
     def test_seed_disjoint_release(self):
         rows = [dict(seed=i) for i in range(TARGET)]
         ordered,splits = partition(rows)

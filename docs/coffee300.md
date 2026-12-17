@@ -51,6 +51,30 @@ A wave is bounded by the specified number of worlds and waves, not a guarantee
 that every candidate succeeds. Completed waves have `waves/*.json` receipts and
 are reusable; never point the generator at another solver's source archive.
 
+## Native comparison (separate reference only)
+
+On the first three complete production waves (seeds 17980019–17980030),
+11/12 passed with the guarded + flat-face Warp teacher vs 4/12 with stock
+Native MuJoCo 4.1.0. All eight Native rejections were grip losses. The Warp
+rejection was a button press without adequate rail support. Four seeds passed
+both, seven only Warp and one neither. Both used the same generated domains,
+nominal parameters, tactile support, hybrid-2 physics model, preparation and
+physical gates. Commands after feedback are not expected to be identical.
+Median maximum tamp offset on the accepted subsets was 0.264 mm (Warp) and
+0.265 mm (Native). These subsets have different sizes and are not matched pairs.
+
+The local comparison recorded 2,221 summed process-seconds for the Native
+attempts and 2,147 summed wave-seconds for Warp (Ryzen 5 5500U / GTX 1650).
+Workers ran concurrently and under varying load. The totals are **not**
+wall-clock speedup, a matched cloud cost comparison or a universal ranking.
+No rejected or Native trajectories are used in the training data.
+
+```sh
+# Run only explicitly. Use an empty, separate reference directory.
+COFOROBO_SIM=native COFOROBO_DEVICE=cpu $P -m experiments.probes.coffee_compare native --start 19 --count 12
+$P -m experiments.probes.coffee_compare compare --start 19 --count 12
+```
+
 ## Modal (paid, alternative to local execution)
 
 ```sh
