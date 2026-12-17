@@ -175,7 +175,7 @@ class Config:
     # Seat support (as the demonstrator's seat_support loop): while the demonstrator's basket rests on
     # the fork, move the left wrist down while the fork load is under lo N and up over hi N.
     tracker_seat: bool = False
-    tracker_seat_step: float = .0004    # m per decision
+    tracker_seat_step: float = .00005   # m per decision; acts only after the world's own landing
     tracker_seat_lo: float = 1.
     tracker_seat_hi: float = 4.
     # Grip loop: close the left fingers further (demo closing direction) while the weakest
@@ -295,7 +295,7 @@ class TrackerAudit(torch.nn.Module):
             if 'anchor_r' in self.ref:
                 self.layout += layout(x[:,208:215],self.ref['anchor_r'],self.retarget)
             self.servo = torch.zeros(len(x),7,device=x.device)
-            self.dz = torch.zeros(len(x),device=x.device)
+            self.dz = torch.zeros(len(x),2,device=x.device)
             self.g = torch.zeros(len(x),device=x.device)
             self.scale = torch.ones(36,device=x.device)
             self.scale[14:] = self.cfg.residual_body_scale
@@ -462,12 +462,15 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None,
     w = ref['weight'][k][:,None]
     target[:,14:21] += w*torch.einsum('nij,nj->ni',ref['pinv'][k],twist)
     if cfg.tracker_seat and dz is not None and support is not None:
+        # dz[:,0] wrist height offset, dz[:,1] latched landing (fork support seen in the seat window).
         on = ref['seat'][now]>0
+        dz[:,1] = torch.where(on,torch.maximum(dz[:,1],(support>.25).float()),0.)
+        on = on&(dz[:,1]>0)
         step = torch.where(support<cfg.tracker_seat_lo,-cfg.tracker_seat_step,
                            torch.where(support>cfg.tracker_seat_hi,cfg.tracker_seat_step,0.))
-        dz.copy_(torch.where(on,(dz+step).clamp(-.015,.004),dz*.9))
+        dz[:,0] = torch.where(on,(dz[:,0]+step).clamp(-.01,.004),dz[:,0]*.95)
         down = torch.zeros(len(k),6,device=dz.device)
-        down[:,2] = dz
+        down[:,2] = dz[:,0]
         target[:,14:21] += torch.einsum('nij,nj->ni',ref['pinv'][k],down)
     if cfg.tracker_grip and g is not None and grip is not None:
         on = ref['held'][now]>0
@@ -624,7 +627,7 @@ class Cycle2(Cycle):
         self.t_retarget = retarget
         self.t_k = torch.zeros(self.n,dtype=torch.long,device=self.dev)
         self.t_servo = torch.zeros(self.n,7,device=self.dev)
-        self.t_dz = torch.zeros(self.n,device=self.dev)
+        self.t_dz = torch.zeros(self.n,2,device=self.dev)
         self.t_g = torch.zeros(self.n,device=self.dev)
         self.t_layout = layout(self.w.qpos[:,-14:-7],self.t_anchor,False)
         self.t_scale = torch.ones(36,device=self.dev)
@@ -1725,6 +1728,7 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             from collections import Counter
             pairs_seen = Counter()
             servo_trace = []
+            stage_trace = []
             for t in range(T):
                 env.step2(keep*eps[t])
                 first = torch.where((first<0)&env.latched,t/30.,first)
@@ -1736,6 +1740,17 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
                 if t%15==14 and '_err' in env.t_ref and (~env.bad).any():
                     al = ~env.bad
                     servo_trace.append([round((t+1)/30,1)]+[round(float(e[al].median()),4) for e in env.t_ref['_err']])
+                if t%15==14 and (~env.bad).any():
+                    al = ~env.bad
+                    L_ = env.contacts.loads[al]
+                    row = int(env.t_k[al].median().clamp_max(len(data['qpos'])-1))
+                    demo_z = float(np.asarray(data['qpos'][row])[-12])
+                    stage_trace.append(dict(t=round((t+1)/30,1),alive=round(float(al.float().mean()),3),row=row,
+                        support=round(float(L_[:,3:5].sum(1).median()),2),grip=round(float(L_[:,:3].amin(1).median()),2),
+                        pad=round(float(L_[:,5].median()),2),chute=round(float((env.pose[al,:3]-env.chute).norm(dim=1).median()),4),
+                        dz_demo=round(float(env.pose[al,2].median())-demo_z,4),
+                        seat_dz=round(float(env.t_dz[al,0].median()),4),grip_g=round(float(env.t_g[al].median()),3),
+                        right_knob=round(float(L_[:,9:13].sum(1).median()),2),bed=round(float(L_[:,13:20].sum(1).median()),2)))
                 if now.any():
                     L = env.contacts.loads
                     st = env.status
@@ -1775,7 +1790,7 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             out[mode+'_alive_base'] = dict(dxy=[round(float(q),4) for q in torch.quantile((env.w.qpos[:,:2]-base0[:,:2]).norm(dim=1)[al],torch.tensor([.5,.9,.99],device=env.dev))] if al.any() else None,
                                            pushed=round(float((env.push.norm(dim=1)>0).float()[al].mean()),3) if al.any() else None)
             print('BASE',mode,json.dumps(out[mode+'_alive_base']),flush=True)
-            out[mode] = dict(at_death=at_death,foreign=pairs_seen.most_common(10),servo_trace=servo_trace,alive=float(ok.float().mean()),alive_at=alive_at,
+            out[mode] = dict(at_death=at_death,foreign=pairs_seen.most_common(10),servo_trace=servo_trace,stage_trace=stage_trace,alive=float(ok.float().mean()),alive_at=alive_at,
                              rates=dict(zip(EVENTS,np.round(env.latched.float().mean(0).cpu().numpy(),4).tolist(),strict=True)),
                              median_s=when,died_quantiles=cause_time,
                              chute_dist_alive=[round(float(q),4) for q in torch.quantile(chute[ok],torch.tensor([.1,.5,.9],device=env.dev))] if ok.any() else None,
