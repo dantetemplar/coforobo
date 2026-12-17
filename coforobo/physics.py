@@ -296,6 +296,12 @@ class SplitStep:
         convex_hash = hashlib.sha256(Path(convex.__file__).read_bytes()).hexdigest()
         if convex_hash!='b6709650a1149d9884d27caea38c9acbc0578b8279b6bb4e940acbd5eb5ea9a8':
             extra['collision_convex_sha256'] = convex_hash
+            from coforobo.packed_ccd import PACKED
+            if convex_hash==PACKED['collision_convex']:
+                core = import_module('mujoco_warp._src.collision_core')
+                extra['collision_core_sha256'] = hashlib.sha256(Path(core.__file__).read_bytes()).hexdigest()
+                if extra['collision_core_sha256']!=PACKED['collision_core']:
+                    raise RuntimeError('Incomplete packed CCD overlay')
         return dict(engine='mjlab',device=str(self.sim.wp_device) if self.sim else device_name(),**extra,
                     mujoco=mj.__version__,mjlab=version('mjlab'),warp=version('warp-lang'),
                     mujoco_warp=version('mujoco-warp'),

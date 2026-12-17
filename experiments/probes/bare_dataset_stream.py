@@ -168,8 +168,13 @@ def run_cluster(task: dict[str, Any], lane=None) -> dict[str, Any]:
         if lane is not None:
             run.cell.physics = lane
         if task.get('prepared'):
-            from experiments.probes.coffee300 import PacketTape
+            from collections import defaultdict
+
+            from experiments.probes.coffee300 import PacketTape, TraceColumn
             run.cell.controller.capture = PacketTape()
+            if len(task['landings'])==1 and len(task['landings'][0]['finishes'])==1:
+                # Avoid copying unused reserved capacity in branched teachers.
+                run.cell.trace = defaultdict(TraceColumn)
         model = run.model
         cell = run.cell
         lo, hi = model.actuator_ctrlrange.T

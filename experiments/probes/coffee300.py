@@ -63,6 +63,35 @@ def validate_result(data):
         raise ValueError('Unbalanced coffee mass')
 
 
+class TraceColumn:
+    """Append-only physical log: dense snapshots, no per-tick ndarray objects."""
+    def __init__(self):
+        self.size = 0
+        self.data = None
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self,key):
+        if self.data is None:
+            raise IndexError('Empty trace')
+        return self.data[:self.size][key]
+
+    def __array__(self,dtype=None,copy=None):
+        import numpy as np
+        return np.array(self[:],dtype=dtype,copy=copy)
+
+    def append(self,value):
+        if self.data is None:
+            import numpy as np
+            sample = np.asarray(value)
+            self.data = np.empty((70000,*sample.shape),dtype=sample.dtype)
+        if self.size>=len(self.data):
+            raise ValueError('Teacher exceeded trace budget')
+        self.data[self.size] = value
+        self.size += 1
+
+
 class PacketTape:
     """Record just the float32 sensor/command channels consumed by the writer."""
     def __init__(self,capacity=70000):

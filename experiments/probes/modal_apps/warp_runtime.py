@@ -22,15 +22,20 @@ runtime = (modal.Image.debian_slim(python_version='3.12')
 
 # Optional experimental layer, never modify the shared stock image or host venv.
 # Mount only the verified algorithm, not another installation's whole package.
-if modal.is_local() and (overlay:=os.environ.get('COFOROBO_EPA_OVERLAY')):
+def collision_runtime(runtime, overlay):
     import hashlib
 
+    from coforobo.packed_ccd import PACKED
     from experiments.probes.warp_epa import BASE, CONVEX, FILE, FLAT_HASH, NORMAL_FILES, PATCHES, STOP_HASHES
     digest = hashlib.sha256((Path(overlay)/FILE).read_bytes()).hexdigest()
     if digest==NORMAL_FILES[FILE] or digest in STOP_HASHES.values():
         files = {**NORMAL_FILES,FILE:digest}
-        if digest==STOP_HASHES['guarded'] and hashlib.sha256((Path(overlay)/CONVEX).read_bytes()).hexdigest()==FLAT_HASH:
+        convex = hashlib.sha256((Path(overlay)/CONVEX).read_bytes()).hexdigest()
+        if digest==STOP_HASHES['guarded'] and convex==FLAT_HASH:
             files[CONVEX] = FLAT_HASH
+        if digest==STOP_HASHES['guarded'] and convex==PACKED['collision_convex']:
+            files.update({f'mujoco_warp/_src/{key}.py':value for key,value in PACKED.items()})
+            runtime = runtime.env({'COFOROBO_CCD_PACKED':'1'})
     elif digest in {p[2] for p in PATCHES.values()}:
         files = {FILE:digest}
     else:
@@ -48,9 +53,14 @@ if modal.is_local() and (overlay:=os.environ.get('COFOROBO_EPA_OVERLAY')):
                         f'src=Path(\'/opt/{kernel.name}\').read_bytes(); '
                         f'assert hashlib.sha256(src).hexdigest()==\'{expected}\'; p.write_bytes(src); '
                         'import py_compile; py_compile.compile(str(p),doraise=True)"')
-    runtime = runtime.run_commands(*commands,
+    return runtime.run_commands(*commands,
         'python -c "from mujoco_warp._src import collision_gjk as gjk; '
         'assert not hasattr(gjk,\'MIN_DIST3\')"')
+
+
+stock_runtime = runtime
+if modal.is_local() and (overlay:=os.environ.get('COFOROBO_EPA_OVERLAY')):
+    runtime = collision_runtime(stock_runtime,overlay)
 
 
 def vision_runtime():

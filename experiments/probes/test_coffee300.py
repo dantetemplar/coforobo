@@ -15,6 +15,23 @@ from experiments.probes.warp_epa import FLAT_HASH, STOP_HASHES
 
 
 class Coffee300Test(TestCase):
+    def test_dense_trace_snapshots(self):
+        from experiments.probes.coffee300 import TraceColumn
+        values = TraceColumn()
+        v = np.ones((3,3))
+        values.append(v)
+        v.fill(2.)
+        values.append(v)
+        values[-1][0] = 3.
+        self.assertEqual(len(values),2)
+        np.testing.assert_array_equal(values[0],np.ones((3,3)))
+        np.testing.assert_array_equal(np.asarray(values)[1,0],[3.,3.,3.])
+        np.testing.assert_array_equal(v,np.full((3,3),2.))
+        numeric = TraceColumn()
+        numeric.append(.75)
+        numeric.append(2.)
+        np.testing.assert_array_equal(np.array(numeric),[.75,2.])
+
     def test_packet_tape_has_no_aliases(self):
         from types import SimpleNamespace
 

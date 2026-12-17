@@ -2,7 +2,7 @@
 
 The **multimodal Transformer is the deployment policy**. MotorField and its derivatives are restricted to training, expert work and historical comparisons. They must not be used to select, generate, blend or replace deployed actions, even on failure.
 
-**Direction A:** [Ψ₀ + SONIC v1.1 selected for H2 fine-tuning](../../journal/2026-12-16-foundation-models.md). Transfer the pretrained weights and adapt the action projections for direct joint control, without the G1 decoder. [H2 training plan and A/B/C comparison](../../journal/2026-12-16-psi-h2-plan.md): test rank-16 LoRA in all 12 Action Expert blocks against projections only and first/last block tuning. LoRA support remains unverified.
+**Direction A:** [Ψ₀ + SONIC v1.1 selected for H2 fine-tuning](../../journal/2026-12-16-foundation-models.md). Transfer the pretrained weights and adapt the action projections for direct joint control, without the G1 decoder. [H2 training plan and A/B comparison](../../journal/2026-12-16-psi-h2-plan.md): test rank-16 LoRA in all 12 Action Expert blocks against training only the new projections. LoRA support remains unverified.
 
 ## Multi-scale memory (10)
 

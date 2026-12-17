@@ -1,0 +1,89 @@
+# Teacher v5 — GPU reach pilot
+
+`coforobo-teacher-v5` is an independent MLP with a 36-channel AMO interface, not Ψ₀. The implemented skill is **approach only**, with a fixed pelvis, 28 active hand/arm channels, held head/legs and no moving material. The last eight channels are masked, not used as joint angles. Reward is progress of the left hand mount toward the handle minus tool motion and action penalties. `evaluate` measures that proxy, **not grasp success or full-cycle physical success**. Free-base WBC, evolving coffee, full audit and the later curriculum in [the plan](../journal/2026-12-17-teacher-v5.md) are not implemented by this pilot.
+
+## Run
+
+From the repository root, build the opt-in overlay once if absent:
+
+```sh
+.venv/bin/python -m experiments.probes.warp_epa out/mjlab/epa/epa_guarded_flat --normals --stop guarded --flat
+export PYTHONPATH=.
+APP=experiments/probes/modal_apps/teacher_v5.py
+modal deploy "$APP"
+# Paid, bounded L4 jobs. No schedule. --worlds 0 only for the profile sweep.
+modal run "$APP" --action profile --worlds 0 --steps 30 --trace
+modal run "$APP" --action benchmark --worlds 256 --steps 30
+```
+
+The image and runtime reject stock or mismatched GJK, convex and flex kernels. The shared `coforobo-mjwarp41-kernels` volume persists JIT artifacts; the separate `coforobo-teacher-v5` volume stores BC/PPO checkpoints. CUDA graph capture combines step1, bias/velocity compensation, bounded servo targets, step2 and overflow checks. All worlds use the same scene model with independent initial tool positions, joint noise and policy samples. One CUDA stream, no GPU → CPU transfers inside the 1 kHz loop. Tick counts repeat 33/34/33. PPO uses synchronous fixed-duration windows starting from park with timeout bootstrapping. The sweep measures three updates per size after warmup and does not save weights. `--trace` samples one separate decision with CUPTI, not part of throughput timing.
+
+## Optional packed CCD (stock and guarded baselines remain unchanged)
+
+[PR #2057](https://github.com/google-deepmind/mujoco_warp/pull/2057) merge tree includes [#2076](https://github.com/google-deepmind/mujoco_warp/pull/2076). The builder checks source and result hashes. It keeps the original 4.1 mesh/material ABI, guarded GJK, the analytic flat-face branch in both dispatch paths, and passes the #1846 contact normal through the split queue. The original signed distance is needed to reconstruct the simplex before EPA. No mesh changes or reduced collision buffers.
+
+```sh
+BASE=out/mjlab/epa/epa_guarded_flat
+OPT=out/mjlab/epa/epa_guarded_flat_packed
+.venv/bin/python -m experiments.probes.warp_packed "$BASE" "$OPT"
+# One bounded L4 sweep; does not replace the deployment or publish weights.
+COFOROBO_EPA_OVERLAY="$OPT" PYTHONPATH=. modal run experiments/probes/modal_apps/teacher_v5.py --action profile --worlds 0 --steps 30
+# Local, separate processes. Fresh filenames only.
+export COFOROBO_ROBOT=h2 COFOROBO_SIM=mjlab COFOROBO_DEVICE=cuda:0 MUJOCO_GL=egl
+PYTHONPATH="$BASE:." .venv/bin/python -m experiments.probes.packed_parity out/lerobot/coffee300-v1/episodes/ep00{19,43,86}_* --output base.json
+COFOROBO_CCD_PACKED=1 PYTHONPATH="$OPT:." .venv/bin/python -m experiments.probes.packed_parity out/lerobot/coffee300-v1/episodes/ep00{19,43,86}_* --reference base.json --output packed.json
+```
+
+The packed profile uses 512/1024/2048/4096 worlds; the baseline sweep remains 64/128/256/512. The 1200 s profile timeout includes cold JIT. Warm timings exclude JIT. The parity probe compares all sorted contact points (IDs, depths, positions and normals including multiplicity) on recorded H2 poses with an empty static bed. It is not a dynamic audit.
+
+## BC and PPO
+
+Use **only explicitly assigned training episodes**. Do not mix held-out seeds. The optional Coffee300 adapter uses the first 3 seconds of each audited episode. This is a cross-domain warm start, not exact fixed-base supervision: recorded sensors are delayed, object poses are at exposure, command targets are interpolated to the first node from the 100 Hz grid. The simulator instead exposes current joint state and tactile readings. Check the transfer separately.
+
+```sh
+.venv/bin/python -m experiments.probes.teacher_v5_data /tmp/train.npz "$TRAIN_EPISODE_1" "$TRAIN_EPISODE_2"
+modal run "$APP" --action bc --updates 200 --samples /tmp/train.npz
+modal run "$APP" --action ppo --checkpoint "$BC_ID" --worlds 256 --steps 90 --updates 10
+modal run "$APP" --action evaluate --checkpoint "$PPO_ID" --worlds 256 --steps 90
+```
+
+Each save returns a fresh ID. Passing a PPO ID to `ppo` restores weights, optimizer and update count at a reset boundary. Keep seed and batch settings unchanged for continuation. Local GPU checks use `PYTHONPATH=out/mjlab/epa/epa_guarded_flat:. COFOROBO_ROBOT=h2 COFOROBO_SIM=mjlab COFOROBO_DEVICE=cuda:0 MUJOCO_GL=egl`.
+
+## Measurements (2026-12-17)
+
+[One Modal L4 run](https://modal.com/apps/bulgakov-29-2004/main/ap-BhvkL51efbREVBO7jGoady), 30 decisions per world per rollout, three timed updates. The first setup including kernel compilation took 353 s. Subsequent setups in this container took 1.7–2.5 s. These are reach-only numbers; the profiler uses ephemeral weights, not a trained policy.
+
+| Worlds | Physics world-steps/s in rollout | Decisions/s incl. PPO |
+|---:|---:|---:|
+| 64 | 37,408 | 1,091 |
+| 128 | 67,170 | 1,993 |
+| 256 | 118,271 | 3,496 |
+| 512 | 177,451 | 5,198 |
+
+At 512 worlds median rollout was 2.885 s vs 0.073 s for optimization. At 256 worlds convex CCD kernels consumed 40.5% and broadphase 9.2% of summed CUDA kernel time on a separate decision. Local reach A/B (GTX 1650, 128 worlds, 64/256 contact/constraint capacity) gave 41.7k world-steps/s for NXN, 38.9k for SAP tile and 35.1k for segmented SAP. Stock 256/1024 capacity with NXN gave 41.1k; kept stock capacity and all physical checks.
+
+For the archive command below, GTX 1650, 128 copies of each frozen pose, median narrowphase time per batch: at 7.5 s, 1.81 ms → 0.46 ms without finger/handle candidates; at 23 s, 1.68 → 0.41 ms. At 48 s, 6.61 ms → 4.37 ms without palm/wood, 5.13 ms without finger/tamper, 5.08 ms without finger/handle (independent removals). Main contact patches: left index and thumb against `sleeve_11`, middle against `sleeve_4`; `palm_band_5/6` and right thumb against `wood_7`. No production geometry changed. Warp 4.1 routes capsule/mesh through convex CCD; only pairs such as capsule/capsule, sphere/capsule and capsule/box use primitive kernels. Before considering replacements, compare contact locations, normals, force traces, grip gaps and full-cycle audit on matched seeds.
+
+## Capsule A/B — rejected for hand/tool training
+
+Run `python -m experiments.probes.v5_capsules <episode-directory>` with the same local CUDA environment as below. The proxy variants are isolated experiment-only subclasses. `body` fits inscribed primitives on seven self-collision links. `tools` replaces 65 finger, palm, handle and knob collision hulls with capsules/spheres. `both` combines them. The probe checks identical masses, inertias, inertial frames, initial poses, friction, contact parameters and masks; it does not change the production model.
+
+GTX 1650, seeds 17980019/43/86, 1,794 recorded poses, 128 worlds. Mean of batch medians in ms; final partial batch padded by repeating its own poses for timing only. Each `forward` recomputes dynamics at a frozen pose with zero velocities and empty bed. Not a policy rollout, speedup for an integrated trajectory or physical success estimate.
+
+| Variant | Forward ms | Narrowphase ms | Missing / extra pair-frames |
+|---|---:|---:|---:|
+| Original | 10.185 | 3.455 | reference |
+| Body | 9.893 | 3.117 | 0 / 0 |
+| Tools | 6.070 | 0.887 | 2,173 / 289 |
+| Both | 5.639 | 0.461 | 2,173 / 289 |
+
+Grouped by anatomical digit and tool part, not individual manifold points. Compared with 12,654 penetrating mesh pair-frames, the tools variant missed all 1,673 left thumb/handle, 324 right thumb/knob and 27 index/button events. Added 276 palm/knob events. Do not use for training. Body-only agreement on these nominal poses cannot rule out missed self-collisions under perturbation. Raw local report: `out/mjlab/teacher-v5/capsules.json`.
+
+## Collision profiling
+
+```sh
+PYTHONPATH=out/mjlab/epa/epa_guarded_flat:. COFOROBO_ROBOT=h2 COFOROBO_SIM=mjlab COFOROBO_DEVICE=cuda:0 MUJOCO_GL=egl \
+.venv/bin/python -m experiments.probes.v5_contacts --episode out/lerobot/coffee300-v1/episodes/ep0019_s17980019_l0_f0 --frames 1 75 230 480 --groups-only
+```
+
+Without `--episode`, inspect the fixed-base reach scene. Without `--groups-only`, also time individual pair removals. Each archive snapshot is replicated across the requested worlds. The probe filters the broadphase buffer only during isolated narrowphase replays; never advances physics with contacts removed. Marginal costs are noisy, overlap across GPU warps and **must not be summed**. `without_us` is not a capsule benchmark. Collision detection includes candidates with no actual contact.
