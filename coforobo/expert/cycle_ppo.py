@@ -99,6 +99,10 @@ class Config:
     hand_deadband: float = .08
     hand_label_tol: float = .02     # |label| below this is a hold (alignment noise), mapped to 0
     nominal_eval: bool = False      # also evaluate at the scene's own tool layout (no shift)
+    # Closed-loop BC error is dominated by joint velocities (cycle_drift: 7.88 -> 0.68 mrad when
+    # only velocities are replaced by the demonstration's). Extra input noise on every velocity
+    # feature during cloning, in units of the feature's data std.
+    bc_vel_noise: float = 0.
 
 
 def shape(a,width):
@@ -469,15 +473,23 @@ def learn(batch,net,opt,bank,bc_coef,cfg,actor_on):
     return dict(kl=kl,clip=torch.stack(clip).mean().item(),epochs=epochs)
 
 
+def velocity_features():
+    """Indices of velocity inputs: joint velocities, base twist, tool twists."""
+    from coforobo.expert.v5 import OBS
+    return torch.cat((torch.arange(45,90),torch.arange(OBS+7,OBS+25)))
+
+
 def clone(net,bank,cfg):
     net.mean.copy_(bank.x.mean(0))
     net.scale.copy_(bank.x.std(0).clamp_min(.02))
     opt = torch.optim.AdamW(net.actor.parameters(),lr=5e-4,fused=True)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt,cfg.bc_updates)
+    sigma = torch.full_like(net.scale,cfg.bc_noise)
+    sigma[velocity_features().to(sigma.device)] = max(cfg.bc_noise,cfg.bc_vel_noise)
     for _ in range(cfg.bc_updates):
         ids = torch.randint(len(bank.x),(1024,),device=bank.x.device)
         x = bank.x[ids]
-        x = x+cfg.bc_noise*net.scale*torch.randn_like(x)
+        x = x+sigma*net.scale*torch.randn_like(x)
         mu,_ = net(x)
         loss = (mu[:,:28]-bank.y[ids]).square().mean()
         opt.zero_grad(set_to_none=True)
@@ -822,6 +834,24 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             out['bc_mse'] = clone(net,bank,cfg)
         counts = np.full(len(STRATA),env.n//len(STRATA))
         counts[0] += env.n-counts.sum()
+        for mode in [m for m in modes if m.startswith('park_')]:
+            # From parking for 11 s, deterministic BC: clean (no randomization), physics-only
+            # randomization (nominal tools), and full eval-style randomization.
+            level,rand = dict(park_clean=(0.,0.),park_physics=(0.,1.),park_full=(1.,1.))[mode]
+            torch.manual_seed(seed)
+            c = np.zeros(len(STRATA),dtype=int)
+            c[0] = env.n
+            s,strata = starts.sample(c)
+            x = env.reset_mixed(s,strata==0,level,rand)
+            for _ in range(330):
+                x,_,_,_ = env.step2(net(x)[0])
+            env.check()
+            out[mode] = dict(alive=float((~env.bad).float().mean()),
+                             rates=dict(zip(EVENTS,np.round(env.latched.float().mean(0).cpu().numpy(),4).tolist(),
+                                            strict=True)),
+                             causes=dict(zip(CAUSES,torch.bincount(env.cause,minlength=len(CAUSES)).tolist(),strict=True)))
+            print('PARK',mode,json.dumps(out[mode]),flush=True)
+        modes = tuple(m for m in modes if not m.startswith('park_'))
         if 'pairs' in modes:
             out['pairs'] = pairs(env,starts,net,cfg)
             print('PAIRS',json.dumps(out['pairs']),flush=True)
