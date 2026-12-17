@@ -135,7 +135,8 @@ def collect(env,net,steps,explore):
 
 def run(action,worlds,steps,updates,seed,root=None,checkpoint='',commit=None):
     import warp as wp
-    if (not 2<=worlds<=512 or not 3<=steps<=240 or not 1<=updates<=100 or
+    limit = 4096 if 'collision_core' in FIXES else 512
+    if (not 2<=worlds<=limit or not 3<=steps<=240 or not 1<=updates<=100 or
             action not in ('benchmark','ppo','evaluate') or (action!='ppo' and updates!=1)):
         raise ValueError('Invalid reach job or budget')
     if action!='benchmark' and (not checkpoint or root is None):

@@ -36,6 +36,21 @@ COFOROBO_CCD_PACKED=1 PYTHONPATH="$OPT:." .venv/bin/python -m experiments.probes
 
 The packed profile uses 512/1024/2048/4096 worlds; the baseline sweep remains 64/128/256/512. The 1200 s profile timeout includes cold JIT. Warm timings exclude JIT. The parity probe compares all sorted contact points (IDs, depths, positions and normals including multiplicity) on recorded H2 poses with an empty static bed. It is not a dynamic audit.
 
+### 2026-12-17 L4 comparison (original mesh colliders)
+
+[Guarded flat](https://modal.com/apps/bulgakov-29-2004/main/ap-TjNAvEgg0eOgiywWIQTISh) with `--large` vs [packed](https://modal.com/apps/bulgakov-29-2004/main/ap-u1I40qY5SIgP8P7XS53bBz). Same 30-decision reach profile and seed, medians of three timed PPO updates per size on separate L4 runs. Free device GiB are snapshots, not peak memory. Startup excluded: 768.6 s for uncached packed (137.7 s GJK, 594.2 s EPA), 84.8 s for cached baseline. Do not compare these as equal cache conditions.
+
+| Worlds | Guarded steps/s | Packed steps/s | Packed PPO decisions/s | Free GiB guarded / packed |
+|---:|---:|---:|---:|---:|
+| 512 | 178,094 | 178,741 | 5,253 | 17.85 / 19.68 |
+| 1024 | 261,377 | 248,220 | 7,256 | 14.02 / 19.38 |
+| 2048 | 303,598 | 317,601 | 9,240 | 6.47 / 18.86 |
+| 4096 | OOM | 333,115 | 9,672 | — / 17.91 |
+
+Baseline 4096 failed allocating 5,813,305,344 bytes for multiccd_clipped. The clear gain is capacity; matched-size throughput changes are small and mixed. Use 2048 for development; 4096 improves PPO decisions/s by only 4.7% and doubles samples per update. Keep packed opt-in. BC/PPO checkpoints are bound to their actual kernel hashes.
+
+Local GTX 1650: 43,500 sorted points on 1,794 poses matched bit-for-bit. Turn2/3 tests against native: 4,891 grip, 1,074 fork and 200 button pair-frames without missed, extra or opposed contacts. Both direct flat-face and inverted rail regression tests passed, as did 18/18 short dynamic windows. Not full cycles. Raw reports: `out/mjlab/teacher-v5/packed/`.
+
 ## BC and PPO
 
 Use **only explicitly assigned training episodes**. Do not mix held-out seeds. The optional Coffee300 adapter uses the first 3 seconds of each audited episode. This is a cross-domain warm start, not exact fixed-base supervision: recorded sensors are delayed, object poses are at exposure, command targets are interpolated to the first node from the 100 Hz grid. The simulator instead exposes current joint state and tactile readings. Check the transfer separately.

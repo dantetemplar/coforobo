@@ -55,7 +55,7 @@ def benchmark(worlds: int=128,steps: int=30):
 
 
 @gpu_job(1200)
-def profile(worlds: int=128,steps: int=30,trace: bool=False):
+def profile(worlds: int=128,steps: int=30,trace: bool=False,large: bool=False):
     setup()
     from coforobo.expert.v5_profile import profile as measure
     if worlds==0:
@@ -64,9 +64,17 @@ def profile(worlds: int=128,steps: int=30,trace: bool=False):
 
         import torch
         reports = []
-        packed = os.environ.get('COFOROBO_CCD_PACKED')=='1'
-        for n in ((512,1024,2048,4096) if packed else (64,128,256,512)):
-            result = measure(n,steps,trace and n==(512 if packed else 256))
+        large = large or os.environ.get('COFOROBO_CCD_PACKED')=='1'
+        for n in ((512,1024,2048,4096) if large else (64,128,256,512)):
+            try:
+                result = measure(n,steps,trace and n==(512 if large else 256))
+            except RuntimeError as exc:
+                # Preserve earlier measurements on the first capacity limit.
+                # Never turn solver overflow or a bad kernel into a valid run.
+                if not (isinstance(exc,torch.cuda.OutOfMemoryError) or
+                        str(exc).startswith('Failed to allocate ') and "device 'cuda:0'" in str(exc)):
+                    raise
+                return [*reports,dict(worlds=n,status='out_of_memory',error=str(exc))]
             print('PROFILE',json.dumps(result),flush=True)
             reports.append(result)
             gc.collect()
@@ -99,14 +107,15 @@ def evaluate(checkpoint: str,worlds: int=128,steps: int=90,seed: int=6319):
 
 
 @app.local_entrypoint()
-def main(action: str='help',worlds: int=128,steps: int=90,updates: int=10,checkpoint: str='',samples: str='',trace: bool=False):
+def main(action: str='help',worlds: int=128,steps: int=90,updates: int=10,checkpoint: str='',samples: str='',
+         trace: bool=False,large: bool=False):
     if action=='help':
         print('Explicitly choose benchmark, profile, bc, ppo or evaluate. Fixed-base reach pilot only.')
         return
     if action=='benchmark':
         result = benchmark.remote(worlds,steps)
     elif action=='profile':
-        result = profile.remote(worlds,steps,trace)
+        result = profile.remote(worlds,steps,trace,large)
     elif action=='bc' and samples:
         result = bc.remote(Path(samples).read_bytes(),updates)
     elif action=='ppo' and checkpoint:
