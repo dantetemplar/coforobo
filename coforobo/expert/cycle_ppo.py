@@ -182,6 +182,9 @@ class Config:
     # Servo target: 'demo' = the demonstrator's basket trajectory (CPU MuJoCo); 'nominal' = the basket
     # trajectory of this tracker's own clean nominal-layout rollout in the batched Warp env.
     tracker_servo_ref: str = 'demo'
+    # With servo_ref 'nominal': load the domain's nominal basket trajectory from this file if it
+    # exists (other scenes must use the domain's, not their own), else record and save it there.
+    tracker_obj_file: str = ''
     tracker_servo_until: int = 0        # >0: no new correction from this row; it decays by servo_after
     tracker_servo_after: float = .05
     # Residual actions are scaled before they are added to the base (policy units keep sigma ~0.01):
@@ -596,6 +599,14 @@ class Cycle2(Cycle):
     def record_nominal(self,starts):
         """Basket trajectory of a clean nominal-layout tracker rollout from parking (servo off)."""
         cfg = self.cfg
+        K = len(self.t_ref['goal'])
+        path = Path(cfg.tracker_obj_file) if cfg.tracker_obj_file else None
+        if path is not None and path.exists():
+            obj = torch.load(path,map_location=self.dev)
+            if len(obj)<K:
+                raise ValueError('Nominal basket trajectory is shorter than the reference')
+            self.t_ref['obj'] = obj[:K].to(self.dev)
+            return -1
         servo,self.cfg = cfg.tracker_servo_from,replace(cfg,tracker_servo_from=0)
         c = np.zeros(len(STRATA),dtype=int)
         c[0] = self.n
@@ -612,6 +623,11 @@ class Cycle2(Cycle):
         if ok.sum()<self.n//2:
             raise RuntimeError('Nominal tracker rollout failed')
         self.t_ref['obj'] = obj[ok.nonzero()[0,0]]
+        if path is not None:
+            if cfg.probe_scene:
+                raise ValueError('The nominal basket trajectory is recorded in the domain scene only')
+            path.parent.mkdir(parents=True,exist_ok=True)
+            torch.save(self.t_ref['obj'].cpu(),path)
         return int(ok.sum())
 
     def tracker_reset(self,park_mask,tick):
