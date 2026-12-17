@@ -108,6 +108,13 @@ class Config:
     bc_vel_noise: float = 0.
     bonus: dict | None = None       # per-event overrides of BONUS
     init: str = ''                  # continue from this checkpoint's policy (actor, critic, std, input stats)
+    # Pre-grasp shaping. The demonstrator grips with the left hand mount 13.3 cm from the handle
+    # centre (never closer), so v1's -12*|mount-handle| pulls the palm into the handle and the
+    # 'reach' event (< 4 cm) can never fire. With a gain > 0 the pre-pick potential instead uses
+    # the mean distance of the mount and thumb to their poses at the demonstrator's first grip,
+    # expressed in the basket frame; 'reach' means within pregrasp_reach of that pose.
+    pregrasp_gain: float = 0.
+    pregrasp_reach: float = .02
 
 
 def shape(a,width):
@@ -167,6 +174,33 @@ class Cycle2(Cycle):
         self.latched = torch.zeros(n,len(EVENTS),dtype=torch.bool,device=self.dev)
         self.bonus = self.w.qpos.new_tensor([{**BONUS,**(cfg.bonus or {})}[k] for k in EVENTS])
         self.cap_geom = m.geom('cap').id
+        self.grasp_bodies = torch.as_tensor([m.body('left_hand_mount').id,m.body('left_hand_thumb_2_link').id],
+                                            device=self.dev)
+        self.grasp_offset = None
+
+    def set_grasp(self,bank):
+        """Mount and thumb poses at the demonstrator's first grip rows, in the basket frame."""
+        grip = torch.nonzero(bank.data['loads'][:,:3].amin(1)>.5).flatten()[:10]
+        ids = grip[torch.arange(self.n,device=self.dev)%len(grip)]
+        s = {k:v[ids] for k,v in bank.data.items()}
+        self.reset_mixed(s,torch.zeros(self.n,dtype=torch.bool,device=self.dev),0.,0.)
+        R = matrix(self.quat[:,self.basket].double()).float()
+        rel = self.xyz[:,self.grasp_bodies]-self.xyz[:,self.basket][:,None]
+        self.grasp_offset = torch.einsum('nji,nkj->nki',R,rel).mean(0)
+        return self.grasp_offset.tolist()
+
+    def pregrasp(self):
+        R = matrix(self.quat[:,self.basket].double()).float()
+        target = self.xyz[:,self.basket][:,None]+torch.einsum('nij,kj->nki',R,self.grasp_offset)
+        return (self.xyz[:,self.grasp_bodies]-target).norm(dim=2).mean(1)
+
+    def progress(self):
+        p = super().progress()
+        if getattr(self,'grasp_offset',None) is None or self.cfg.pregrasp_gain<=0:
+            return p
+        old = (self.xyz[:,self.left]-self.geom[:,self.handle]).norm(dim=1)
+        shaped = p+12*old-self.cfg.pregrasp_gain*self.pregrasp()
+        return torch.where(self.status[:,0]>0,p,shaped)
 
     def _tick(self):
         super()._tick()
@@ -287,7 +321,10 @@ class Cycle2(Cycle):
 
     def events(self):
         loads = self.contacts.loads
-        reach = (self.xyz[:,self.left]-self.geom[:,self.handle]).norm(dim=1)<.04
+        if self.grasp_offset is None or self.cfg.pregrasp_gain<=0:
+            reach = (self.xyz[:,self.left]-self.geom[:,self.handle]).norm(dim=1)<.04
+        else:
+            reach = self.pregrasp()<self.cfg.pregrasp_reach
         touch = loads[:,:3].amax(1)>.2
         grip = loads[:,:3].amin(1)>.5
         st = self.status
@@ -607,6 +644,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
                     bank.y = torch.cat((bank.y,part.y))
         if bank is not None:
             bank.y = unshape(bank.y,cfg.hand_deadband,cfg.hand_label_tol)
+        grasp = env.set_grasp(bank) if bank is not None and cfg.pregrasp_gain>0 else None
         starts = Starts(env,bank)
         hold = {}
         if bank is not None and cfg.viable>0:
@@ -666,7 +704,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
 
         curriculum = Curriculum(STRATA,starts.available,cfg.frontier,cfg.promote)
         log(dict(task=TASK,label=label,run=folder.name,domain=domain,bc_seeds=seeds,worlds=worlds,bc_mse=mse,
-                 bc_rows=0 if bank is None else len(bank.x),config=asdict(cfg),hold=hold,
+                 bc_rows=0 if bank is None else len(bank.x),config=asdict(cfg),hold=hold,grasp_offset=grasp,
                  hand_label_moving=None if bank is None else float((bank.y[:,:14]!=0).float().mean()),
                  strata=[n for n,a in zip(STRATA,starts.available,strict=True) if a]))
         t_eval = time.monotonic()
@@ -782,6 +820,72 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
 
 
 
+def _hand(env):
+    """Left hand mount to handle centre, per finger handle loads, finger joint goals."""
+    reach = (env.xyz[:,env.left]-env.geom[:,env.handle]).norm(dim=1)
+    return reach,env.contacts.loads[:,:3]
+
+
+@torch.no_grad()
+def geometry(env,bank):
+    """Hand-handle distance of the demonstrator: all rows, rows with a grip, first grip row."""
+    data = bank.data
+    rows = len(data['tick'])
+    reach,grip = [],[]
+    for lo in range(0,rows,env.n):
+        ids = torch.arange(lo,min(rows,lo+env.n),device=env.dev)
+        ids = torch.cat((ids,ids[-1:].expand(env.n-len(ids))))
+        s = {k:v[ids] for k,v in data.items()}
+        env.reset_mixed(s,torch.zeros(env.n,dtype=torch.bool,device=env.dev),0.,0.)
+        d,_ = env.pregrasp() if env.grasp_offset is not None else _hand(env)[0],None
+        k = min(env.n,rows-lo)
+        reach.append(d[:k])
+        grip.append((s['loads'][:k,:3].amin(1)>.5))
+    reach,grip = torch.cat(reach),torch.cat(grip)
+    tick = data['tick'][:rows]
+    first = int(torch.nonzero(grip)[0]) if grip.any() else -1
+    q = torch.tensor([.05,.5,.95],device=env.dev)
+    return dict(rows=rows,grip_rows=int(grip.sum()),first_grip_row=first,
+                first_grip_tick=float(tick[first]) if first>=0 else None,
+                reach_at_first_grip=float(reach[first]) if first>=0 else None,
+                reach_grip_q=torch.quantile(reach[grip],q).tolist() if grip.any() else None,
+                reach_min_all=float(reach.min()),
+                reach_before_grip=reach[max(0,first-60):first+1:10].tolist() if first>=0 else None)
+
+
+@torch.no_grad()
+def trace(env,starts,net,level,steps=330):
+    """Deterministic policy from parking: timeline of reach, finger contacts, grip, survival."""
+    torch.manual_seed(EVAL_SEED)
+    budget = env.budget.clone()
+    env.budget.zero_()
+    c = np.zeros(len(STRATA),dtype=int)
+    c[0] = env.n
+    s,strata = starts.sample(c)
+    x = env.reset_mixed(s,strata==0,level,1.)
+    rows = []
+    best = torch.full((env.n,),9.,device=env.dev)
+    fingers = torch.zeros(env.n,3,dtype=torch.bool,device=env.dev)
+    try:
+        for t in range(steps):
+            x,_,_,_ = env.step2(net(x)[0])
+            d,f = _hand(env)
+            alive = ~env.bad
+            best = torch.minimum(best,torch.where(alive,d,best))
+            fingers |= (f>.2)&alive[:,None]
+            if t%15==14:
+                rows.append(dict(t=round((t+1)/30,1),alive=round(float(alive.float().mean()),3),
+                                 reach_med=round(float(d[alive].median()) if alive.any() else -1,4),
+                                 thumb_middle_index=[round(float(v),3) for v in ((f>.2)&alive[:,None]).float().mean(0)],
+                                 grip=round(float(((f>.5).all(1)&alive).float().mean()),3)))
+    finally:
+        env.budget.copy_(budget)
+    q = torch.tensor([.05,.5,.95],device=env.dev)
+    return dict(timeline=rows,closest_q=torch.quantile(best,q).tolist(),
+                ever_touched=[round(float(v),3) for v in fingers.float().mean(0)],
+                causes=dict(zip(CAUSES,torch.bincount(env.cause,minlength=len(CAUSES)).tolist(),strict=True)))
+
+
 @torch.no_grad()
 def pairs(env,starts,net,cfg,steps=240):
     """Non-whitelisted contact pairs (body names) of the deterministic policy from parking."""
@@ -842,10 +946,22 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
         starts = Starts(env,bank)
         out['park_keys'] = sorted(starts.park)
         net = Policy().cuda()
-        with torch.enable_grad():
-            out['bc_mse'] = clone(net,bank,cfg)
+        if cfg.init:
+            net.load_state_dict(torch.load(cfg.init,map_location='cuda:0',weights_only=False)['net'])
+        else:
+            with torch.enable_grad():
+                out['bc_mse'] = clone(net,bank,cfg)
         counts = np.full(len(STRATA),env.n//len(STRATA))
         counts[0] += env.n-counts.sum()
+        if cfg.pregrasp_gain>0:
+            out['grasp_offset'] = env.set_grasp(bank)
+        if 'geometry' in modes:
+            out['geometry'] = geometry(env,bank)
+            print('GEOMETRY',json.dumps(out['geometry']),flush=True)
+        for mode in [m for m in modes if m.startswith('trace_')]:
+            out[mode] = trace(env,starts,net,level=0. if mode=='trace_nominal' else 1.)
+            print('TRACE',mode,json.dumps(out[mode]),flush=True)
+        modes = tuple(m for m in modes if m!='geometry' and not m.startswith('trace_'))
         for mode in [m for m in modes if m.startswith('park_')]:
             # From parking for 11 s, deterministic BC: clean (no randomization), physics-only
             # randomization (nominal tools), and full eval-style randomization.
