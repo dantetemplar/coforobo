@@ -107,6 +107,7 @@ class Config:
     # feature during cloning, in units of the feature's data std.
     bc_vel_noise: float = 0.
     bonus: dict | None = None       # per-event overrides of BONUS
+    init: str = ''                  # continue from this checkpoint's policy (actor, critic, std, input stats)
 
 
 def shape(a,width):
@@ -617,7 +618,12 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
         with torch.no_grad():
             net.log_std.fill_(cfg.log_std0)
         mse = None
-        if cfg.bc:
+        if cfg.init:
+            state = torch.load(cfg.init,map_location='cuda:0',weights_only=False)
+            if state['task']!=TASK or state['domain']!=domain:
+                raise ValueError('Checkpoint from another task or domain')
+            net.load_state_dict(state['net'])
+        elif cfg.bc:
             mse = clone(net,bank,cfg)
         else:
             # Observation statistics only (no action labels): bank states if any, else parking rollouts.
