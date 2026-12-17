@@ -228,7 +228,8 @@ class Cycle:
             ids = self.arms
             v = w.qvel[:,self.vel[ids]]
             eq = w.ctrl[:,ids]-(self.bias[:,self.vel[ids]]+self.kv[ids]*v)/self.kp[ids]
-            self.prev[:,ids] = eq.clamp(self.lo[ids],self.hi[ids])
+            # A mixed reset can also sample tick zero: no preceding ctrl exists.
+            self.prev[:,ids] = torch.where(s['tick'][:,None]>0,eq.clamp(self.lo[ids],self.hi[ids]),self.prev[:,ids])
             self.speed[:,ids] = (v*.001).clamp(-.0039,.0039)
         noise = torch.rand(self.n,device=self.dev)
         strength = randomize*(noise>=.2).float()

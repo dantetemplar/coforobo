@@ -78,9 +78,12 @@ class Bank:
                     ('h','depth','rotation','vel','omega','last','lost','packets') else torch.float32) for k,a in data.items()}
         self.ids = [torch.as_tensor(a,device=env.dev) for a in indices]
         s = self.data
-        self.x = features(s['qpos'],s['qvel'],s['prev'],s['touch'],s['loads'],s['coffee'],station or env.station,
+        # Supervised targets only. Reset and rollout use physical state, never these labels.
+        goals = s.get('motor_goal',s['prev'])
+        self.x = features(s['qpos'],s['qvel'],goals,s['touch'],s['loads'],s['coffee'],station or env.station,
                           env.pos,env.vel,env.sdk)[:-1]
-        self.y = (s['prev'][1:,env.amo]-s['prev'][:-1,env.amo])/.1
+        self.y = (goals[1:,env.amo]-goals[:-1,env.amo])/.1
+        self.data.pop('motor_goal',None)
         if self.x.shape!=(len(self.y),INPUT) or not torch.isfinite(self.x).all():
             raise ValueError('Invalid BC data')
 
@@ -218,6 +221,8 @@ def train(raw,root: Path,commit,*,worlds=2048,seconds=2400,seed=4217,bc_updates=
             # contact state into a different station for RL.
             for blob in additional:
                 key,values,bins = load_bank(blob)
+                if ('motor_goal' in values)!=('motor_goal' in data):
+                    raise ValueError('Mixed nominal and motor-aligned BC targets')
                 if key in seeds or key==17980086:
                     raise ValueError('Repeated scene or evaluation leakage')
                 seeds.append(key)

@@ -43,7 +43,8 @@ class CheckCell(BareCell):
 
 
 @torch.no_grad()
-def audit(policy,seed,deadline):
+def exercise(policy,seed,deadline,decisions):
+    """Return the unmodified physical trace for a caller-specified horizon."""
     cfg = BareStation.draw(seed)
     m,bed = cfg.build()
     kp,kd = m.actuator_gainprm[:,0].copy(),-m.actuator_biasprm[:,2].copy()
@@ -64,7 +65,7 @@ def audit(policy,seed,deadline):
         return torch.as_tensor(x,device=dev,dtype=torch.float32).reshape(1,-1)
     failure = None
     try:
-        for i in range(1800):
+        for i in range(decisions):
             if time.monotonic()>=deadline:
                 failure = 'evaluation truncated by soft budget'
                 break
@@ -87,6 +88,12 @@ def audit(policy,seed,deadline):
                                     'base_n','handle_mat_n','park_n','right_n','palm_n','patch_n')])
     except CycleError as exc:
         failure = str(exc)
+    return c,failure
+
+
+def audit(policy,seed,deadline):
+    c,failure = exercise(policy,seed,deadline,1800)
+    bed = c.powder
     report = evaluate(c,failure)
     return dict(seed=seed,physical=bool(report['physical']),reason=report.get('failure'),
                 ticks=len(c.trace['ctrl']),picked=bool(c.picked),returned=bool(c.returned),
