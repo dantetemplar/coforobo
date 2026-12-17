@@ -103,6 +103,7 @@ class Config:
     # only velocities are replaced by the demonstration's). Extra input noise on every velocity
     # feature during cloning, in units of the feature's data std.
     bc_vel_noise: float = 0.
+    bonus: dict | None = None       # per-event overrides of BONUS
 
 
 def shape(a,width):
@@ -160,7 +161,7 @@ class Cycle2(Cycle):
         q[m.joint('head_pitch_joint').qposadr.item()] = .82
         self.park_q = self.w.qpos.new_tensor(q)
         self.latched = torch.zeros(n,len(EVENTS),dtype=torch.bool,device=self.dev)
-        self.bonus = self.w.qpos.new_tensor([BONUS[k] for k in EVENTS])
+        self.bonus = self.w.qpos.new_tensor([{**BONUS,**(cfg.bonus or {})}[k] for k in EVENTS])
         self.cap_geom = m.geom('cap').id
 
     def _tick(self):
