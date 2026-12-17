@@ -141,6 +141,13 @@ class Config:
     tracker: bool = False
     tracker_rows: int = 660
     tracker_retarget: bool = True
+    # 'lift': the layout offset fades out while the basket is lifted (v13). 'carry': it is kept
+    # through the lift (straight up out of the holder) and fades during the horizontal carry.
+    tracker_fade: str = 'lift'
+    # >0: the right hand and arm hold the demonstrator's goal of this row from then on (the left
+    # arm keeps its seat support until tracker_rows; the right arm would otherwise reach for the
+    # dose button, a later skill).
+    tracker_freeze_right: int = 0
 
 
 def shape(a,width):
@@ -240,12 +247,15 @@ class TrackerAudit(torch.nn.Module):
         return shape(mu+base,self.width),value
 
 
-def tracker_reference(model,data,amo,rows):
+def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0):
     """Demonstrator command trajectory (bank rows) with per-row left wrist retarget constants."""
     import mujoco as mj
     amo = np.asarray(amo)
     rows = min(rows,len(data['motor_goal']))
-    goal = np.asarray(data['motor_goal'][:rows])[:,amo[:28]]
+    goal = np.asarray(data['motor_goal'][:rows])[:,amo[:28]].copy()
+    if freeze_right>0:
+        right = np.r_[7:14,21:28]
+        goal[freeze_right:,right] = goal[freeze_right-1,right]
     qpos = np.asarray(data['qpos'][:rows])
     d = mj.MjData(model)
     body = model.body('left_wrist_yaw_link').id
@@ -265,7 +275,13 @@ def tracker_reference(model,data,amo,rows):
     def s(t):
         t = np.clip(t,0,1)
         return t*t*(3-2*t)
-    weight = s(reach/.6)*(1-s((lifted-.01)/.105))
+    if fade=='lift':
+        weight = s(reach/.6)*(1-s((lifted-.01)/.105))
+    else:
+        support = np.asarray(data['loads'][:,3:5]).sum(1)
+        k0 = int(np.argmax(lifted>=.105))+15
+        k1 = int(np.argmax(support>.25))-60
+        weight = s(reach/.6)*(1-s((np.arange(rows)-k0)/max(1,k1-k0)))
     return dict(goal=goal,pinv=pinv,wrist=wrist,weight=weight,anchor=qpos[0,-14:-7].copy(),
                 tick=np.asarray(data['tick'][:rows]))
 
@@ -970,7 +986,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
                 raise ValueError('Tracker residual needs banks and no BC')
             dm,_ = BareStation.draw(domain).build()
             drives.apply(dm)
-            env.set_tracker(tracker_reference(dm,loaded[0][1],env.amo.cpu().numpy(),cfg.tracker_rows),
+            env.set_tracker(tracker_reference(dm,loaded[0][1],env.amo.cpu().numpy(),cfg.tracker_rows,cfg.tracker_fade,cfg.tracker_freeze_right),
                             cfg.tracker_retarget)
             net = Policy().cuda()
         else:
@@ -1389,7 +1405,7 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             # Scripted tracker alone (no policy) from parking for eval_steps decisions.
             level,rand = dict(track_clean=(0.,0.),track_physics=(0.,1.),track_full=(1.,1.),
                               track_full_noret=(1.,1.))[mode]
-            env.set_tracker(tracker_reference(model,data,env.amo.cpu().numpy(),cfg.tracker_rows),
+            env.set_tracker(tracker_reference(model,data,env.amo.cpu().numpy(),cfg.tracker_rows,cfg.tracker_fade,cfg.tracker_freeze_right),
                             mode!='track_full_noret')
             torch.manual_seed(EVAL_SEED)
             c = np.zeros(len(STRATA),dtype=int)
