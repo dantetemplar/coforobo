@@ -156,6 +156,16 @@ class Config:
     # Colored exploration noise (Hollenstein et al. 2024, colored noise in PPO): per-world unit-variance
     # noise with power spectrum 1/f^beta along the rollout (0: white). The marginal stays N(mu, sigma).
     noise_beta: float = 0.
+    # Retarget fade-in over the first rows instead of by arm distance from parking (0: distance).
+    tracker_fadein_rows: int = 0
+    # Object-centric servo (privileged basket pose): from this row on, the left arm goal integrates
+    # gain * J+ [basket position and orientation error w.r.t. the demonstrator's basket trajectory,
+    # moved by the same faded layout transform]. 0: off.
+    tracker_servo_from: int = 0
+    tracker_servo_gain: float = .3
+    # Residual actions are scaled before they are added to the base (policy units keep sigma ~0.01):
+    # arms and stance need ~20x smaller corrections than the fingers' dead-zone interface.
+    residual_body_scale: float = 1.
 
 
 def shape(a,width):
@@ -249,13 +259,17 @@ class TrackerAudit(torch.nn.Module):
         if self.k is None:
             self.k = torch.zeros(len(x),dtype=torch.long,device=x.device)
             self.layout = layout(x[:,201:208],self.anchor,self.retarget)
+            self.servo = torch.zeros(len(x),7,device=x.device)
+            self.scale = torch.ones(36,device=x.device)
+            self.scale[14:] = self.cfg.residual_body_scale
         mu,value = self.net(x)
-        base = tracker_base(self.ref,self.k,x[:,156:201][:,amo[:28]],self.layout,self.anchor,self.cfg)
+        base = tracker_base(self.ref,self.k,x[:,156:201][:,amo[:28]],self.layout,self.anchor,self.cfg,
+                            x[:,201:208],self.servo)
         self.k = self.k+1
-        return shape(mu+base,self.width),value
+        return shape(mu*self.scale+base,self.width),value
 
 
-def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0):
+def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0):
     """Demonstrator command trajectory (bank rows) with per-row left wrist retarget constants."""
     import mujoco as mj
     amo = np.asarray(amo)
@@ -283,15 +297,16 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0):
     def s(t):
         t = np.clip(t,0,1)
         return t*t*(3-2*t)
+    rise = s(np.arange(rows)/fadein) if fadein>0 else s(reach/.6)
     if fade=='lift':
-        weight = s(reach/.6)*(1-s((lifted-.01)/.105))
+        weight = rise*(1-s((lifted-.01)/.105))
     else:
         support = np.asarray(data['loads'][:,3:5]).sum(1)
         k0 = int(np.argmax(lifted>=.105))+15
         k1 = int(np.argmax(support>.25))-60
-        weight = s(reach/.6)*(1-s((np.arange(rows)-k0)/max(1,k1-k0)))
+        weight = rise*(1-s((np.arange(rows)-k0)/max(1,k1-k0)))
     return dict(goal=goal,pinv=pinv,wrist=wrist,weight=weight,anchor=qpos[0,-14:-7].copy(),
-                tick=np.asarray(data['tick'][:rows]))
+                obj=qpos[:,-14:-7].copy(),tick=np.asarray(data['tick'][:rows]))
 
 
 def layout(pose,anchor,retarget):
@@ -304,15 +319,45 @@ def layout(pose,anchor,retarget):
     return shift,R
 
 
-def tracker_base(ref,k,command,lay,anchor,cfg):
-    """Proportional command regulator toward the (retargeted) demonstrator goal of the next row."""
+def expmap(v):
+    """Rotation matrices of a batch of rotation vectors (Rodrigues)."""
+    a = v.norm(dim=1).clamp_min(1e-9)
+    k = v/a[:,None]
+    K = torch.zeros(len(v),3,3,device=v.device)
+    K[:,0,1],K[:,0,2],K[:,1,0],K[:,1,2],K[:,2,0],K[:,2,1] = -k[:,2],k[:,1],k[:,2],-k[:,0],-k[:,1],k[:,0]
+    I = torch.eye(3,device=v.device).expand(len(v),3,3)
+    return I+torch.sin(a)[:,None,None]*K+(1-torch.cos(a))[:,None,None]*(K@K)
+
+
+def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None):
+    """Proportional command regulator toward the (retargeted) demonstrator goal of the next row.
+
+    With pose and servo (n,7) state: closed-loop correction of the left arm toward the
+    demonstrator's basket trajectory (faded layout transform), integrated in servo.
+    """
     K = len(ref['goal'])
     k = (k+1).clamp_max(K-1)
     target = ref['goal'][k].clone()
     shift,R = lay
     lever = ref['wrist'][k]-anchor[:3]
     twist = torch.cat((shift+torch.einsum('nij,nj->ni',R,lever)-lever,rotvec(R)),1)
-    target[:,14:21] += ref['weight'][k][:,None]*torch.einsum('nij,nj->ni',ref['pinv'][k],twist)
+    w = ref['weight'][k][:,None]
+    target[:,14:21] += w*torch.einsum('nij,nj->ni',ref['pinv'][k],twist)
+    if servo is not None and cfg.tracker_servo_from>0:
+        obj = ref['obj'][k]
+        Rw = expmap(w*rotvec(R))
+        goal_p = obj[:,:3]+w*(shift+torch.einsum('nij,nj->ni',R,obj[:,:3]-anchor[:3])-(obj[:,:3]-anchor[:3]))
+        goal_R = Rw@matrix(obj[:,3:7].double()).float()
+        cur_R = matrix(pose[:,3:7].double()).float()
+        e_rot = rotvec(goal_R@cur_R.transpose(1,2))
+        e_pos = goal_p-pose[:,:3]
+        arm = ref['wrist'][k]-obj[:,:3]
+        v = e_pos+torch.cross(e_rot,arm,dim=1)
+        dq = cfg.tracker_servo_gain*torch.einsum('nij,nj->ni',ref['pinv'][k],torch.cat((v,e_rot),1))
+        dq = dq*(.01/dq.norm(dim=1,keepdim=True).clamp_min(.01))
+        on = (k>=cfg.tracker_servo_from)[:,None]
+        servo.copy_(torch.where(on,servo+dq,0.))
+        target[:,14:21] += servo
     b = torch.zeros(len(k),36,device=command.device)
     b[:,:28] = ((target-command)/.1).clamp(-1,1)
     # The env's finger dead zone is part of the interface: pre-compensate it.
@@ -414,18 +459,23 @@ class Cycle2(Cycle):
         self.t_tick = torch.as_tensor(ref['tick'],device=self.dev,dtype=torch.float64)
         self.t_retarget = retarget
         self.t_k = torch.zeros(self.n,dtype=torch.long,device=self.dev)
+        self.t_servo = torch.zeros(self.n,7,device=self.dev)
         self.t_layout = layout(self.w.qpos[:,-14:-7],self.t_anchor,False)
+        self.t_scale = torch.ones(36,device=self.dev)
+        self.t_scale[14:] = self.cfg.residual_body_scale
 
     def tracker_reset(self,park_mask,tick):
         # Bank rows continue the demonstrator's clock at their own tick; parking starts at row 0.
         k = torch.searchsorted(self.t_tick,tick.double().contiguous()).clamp_max(len(self.t_tick)-1)
         self.t_k.copy_(torch.where(park_mask,0,k))
+        self.t_servo.zero_()
         shift,R = layout(self.w.qpos[:,-14:-7],self.t_anchor,self.t_retarget)
         pm = park_mask[:,None]
         self.t_layout = (torch.where(pm,shift,0.),torch.where(pm[:,:,None],R,torch.eye(3,device=self.dev)))
 
     def tracker_action(self):
-        return tracker_base(self.t_ref,self.t_k,self.prev[:,self.amo[:28]],self.t_layout,self.t_anchor,self.cfg)
+        return tracker_base(self.t_ref,self.t_k,self.prev[:,self.amo[:28]],self.t_layout,self.t_anchor,self.cfg,
+                            self.w.qpos[:,-14:-7],self.t_servo)
 
     def set_retarget(self,constants):
         c = constants
@@ -658,7 +708,7 @@ class Cycle2(Cycle):
         if getattr(self,'r',None) is not None:
             a = self.retarget_action(a)
         if getattr(self,'t_ref',None) is not None:
-            a = a+self.tracker_action()
+            a = a*self.t_scale+self.tracker_action()
             self.t_k += 1
         obs,r,done = self.step(shape(a,self.cfg.hand_deadband))
         self.bad |= self.broken
@@ -1007,7 +1057,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
                 raise ValueError('Tracker residual needs banks and no BC')
             dm,_ = BareStation.draw(domain).build()
             drives.apply(dm)
-            env.set_tracker(tracker_reference(dm,loaded[0][1],env.amo.cpu().numpy(),cfg.tracker_rows,cfg.tracker_fade,cfg.tracker_freeze_right),
+            env.set_tracker(tracker_reference(dm,loaded[0][1],env.amo.cpu().numpy(),cfg.tracker_rows,cfg.tracker_fade,cfg.tracker_freeze_right,cfg.tracker_fadein_rows),
                             cfg.tracker_retarget)
             net = Policy().cuda()
         else:
@@ -1435,7 +1485,7 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             keep = torch.zeros(36,device=env.dev)
             if group:
                 keep[group[0]:group[1]] = .01
-            env.set_tracker(tracker_reference(model,data,env.amo.cpu().numpy(),cfg.tracker_rows,cfg.tracker_fade,cfg.tracker_freeze_right),
+            env.set_tracker(tracker_reference(model,data,env.amo.cpu().numpy(),cfg.tracker_rows,cfg.tracker_fade,cfg.tracker_freeze_right,cfg.tracker_fadein_rows),
                             mode!='track_full_noret')
             torch.manual_seed(EVAL_SEED)
             c = np.zeros(len(STRATA),dtype=int)
