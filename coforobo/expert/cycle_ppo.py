@@ -115,6 +115,13 @@ class Config:
     # expressed in the basket frame; 'reach' means within pregrasp_reach of that pose.
     pregrasp_gain: float = 0.
     pregrasp_reach: float = .02
+    # Bodies whose demonstrator grip poses form the target. The hand alone lets the policy reach
+    # by adducting the shoulder into the torso (v8 probe: left_shoulder_roll/torso in 1081/2048).
+    pregrasp_bodies: tuple = ('left_hand_mount','left_hand_thumb_2_link')
+    # Recovery starts: approach-stratum bank rows (no object contact yet) get Gaussian offsets on
+    # the 14 arm joints and hold the perturbed pose, so the policy learns to return to the
+    # demonstrator's funnel instead of only replaying it.
+    approach_noise: float = 0.
 
 
 def shape(a,width):
@@ -174,8 +181,7 @@ class Cycle2(Cycle):
         self.latched = torch.zeros(n,len(EVENTS),dtype=torch.bool,device=self.dev)
         self.bonus = self.w.qpos.new_tensor([{**BONUS,**(cfg.bonus or {})}[k] for k in EVENTS])
         self.cap_geom = m.geom('cap').id
-        self.grasp_bodies = torch.as_tensor([m.body('left_hand_mount').id,m.body('left_hand_thumb_2_link').id],
-                                            device=self.dev)
+        self.grasp_bodies = torch.as_tensor([m.body(b).id for b in cfg.pregrasp_bodies],device=self.dev)
         self.grasp_offset = None
 
     def set_grasp(self,bank):
@@ -248,7 +254,7 @@ class Cycle2(Cycle):
                     last=basket[:,:3].double(),rotation=matrix(basket[:,3:7].double()),
                     packets=z(64,7,dtype=torch.float64),air=z(),tick=z())
 
-    def reset_mixed(self,s,park_mask,level,randomize):
+    def reset_mixed(self,s,park_mask,level,randomize,perturb=None):
         """Bank rows restore their physical snapshot; parking rows get a randomized layout.
 
         level in [0,1] scales the tool layout amplitude. Only rigid moves of
@@ -279,6 +285,15 @@ class Cycle2(Cycle):
         eq = w.ctrl[:,ids]-(self.bias[:,self.vel[ids]]+self.kv[ids]*v)/self.kp[ids]
         self.prev[:,ids] = torch.where(s['tick'][:,None]>0,eq.clamp(self.lo[ids],self.hi[ids]),self.prev[:,ids])
         self.speed[:,ids] = (v*.001).clamp(-.0039,.0039)
+        if perturb is not None and self.cfg.approach_noise>0 and perturb.any():
+            qi = self.pos[ids]
+            m = perturb[:,None]
+            q = (w.qpos[:,qi]+m*self.cfg.approach_noise*torch.randn(n,len(ids),device=self.dev))
+            q = q.clamp(self.lo[ids],self.hi[ids])
+            w.qpos[:,qi] = torch.where(m,q,w.qpos[:,qi])
+            w.qvel[:,self.vel[ids]] = torch.where(m,0.,w.qvel[:,self.vel[ids]])
+            self.prev[:,ids] = torch.where(m,q,self.prev[:,ids])
+            self.speed[:,ids] = torch.where(m,0.,self.speed[:,ids])
         noise = torch.rand(n,device=self.dev)
         strength = randomize*(noise>=.2).float()
         self.tamper_mass.copy_(self.mass0)
@@ -445,7 +460,7 @@ def gae(reward,value,terminal,following,gamma,lam):
 @torch.no_grad()
 def rollout(env: Cycle2,starts: Starts,net,counts,steps,level,cfg,explore=True,randomize=1.):
     s,strata = starts.sample(counts)
-    x = env.reset_mixed(s,strata==0,level,randomize)
+    x = env.reset_mixed(s,strata==0,level,randomize,perturb=(strata==1) if explore else None)
     phi0 = env.potential.clone()
     rows = []
     total = x.new_zeros(env.n)
@@ -854,6 +869,34 @@ def geometry(env,bank):
 
 
 @torch.no_grad()
+def finger_goals(env,starts,bank,net):
+    """Left-hand finger goals (AMO 0:7, rad) of the demonstrator vs the deterministic policy."""
+    left = env.amo[:7]
+    goal = bank.data['prev'][:,left]
+    grip = torch.nonzero(bank.data['loads'][:,:3].amin(1)>.5).flatten()
+    first = int(grip[0])
+    demo = {f'row{i}':[round(float(v),3) for v in goal[i]] for i in (0,30,60,90,first-30,first-10,first,first+30)}
+    torch.manual_seed(EVAL_SEED)
+    c = np.zeros(len(STRATA),dtype=int)
+    c[0] = env.n
+    s,strata = starts.sample(c)
+    x = env.reset_mixed(s,strata==0,0.,1.)
+    budget = env.budget.clone()
+    env.budget.fill_(1e9)
+    policy = {}
+    try:
+        for t in range(150):
+            x,_,_,_ = env.step2(net(x)[0])
+            if t%30==29:
+                policy[f'{(t+1)/30:.0f}s'] = [round(float(v),3) for v in env.prev[:,left].median(0).values]
+    finally:
+        env.budget.copy_(budget)
+    moving = (bank.y[:,:7]!=0).any(1)
+    return dict(first_grip_row=first,demo=demo,policy=policy,
+                moving_rows_before_grip=int(moving[:first].sum()),moving_rows=int(moving.sum()))
+
+
+@torch.no_grad()
 def trace(env,starts,net,level,steps=330):
     """Deterministic policy from parking: timeline of reach, finger contacts, grip, survival."""
     torch.manual_seed(EVAL_SEED)
@@ -955,13 +998,16 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
         counts[0] += env.n-counts.sum()
         if cfg.pregrasp_gain>0:
             out['grasp_offset'] = env.set_grasp(bank)
+        if 'fingers' in modes:
+            out['fingers'] = finger_goals(env,starts,bank,net)
+            print('FINGERS',json.dumps(out['fingers']),flush=True)
         if 'geometry' in modes:
             out['geometry'] = geometry(env,bank)
             print('GEOMETRY',json.dumps(out['geometry']),flush=True)
         for mode in [m for m in modes if m.startswith('trace_')]:
             out[mode] = trace(env,starts,net,level=0. if mode=='trace_nominal' else 1.)
             print('TRACE',mode,json.dumps(out[mode]),flush=True)
-        modes = tuple(m for m in modes if m!='geometry' and not m.startswith('trace_'))
+        modes = tuple(m for m in modes if m not in ('geometry','fingers') and not m.startswith('trace_'))
         for mode in [m for m in modes if m.startswith('park_')]:
             # From parking for 11 s, deterministic BC: clean (no randomization), physics-only
             # randomization (nominal tools), and full eval-style randomization.
