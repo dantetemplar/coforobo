@@ -170,6 +170,8 @@ class Config:
     # g = 1 (pure P on the next goal) oscillates without damping under a one-decision action delay
     # (x' = x + r - x_prev: |z| = 1); g < 1 adds the reference feedforward and damps it.
     tracker_fb: float = 1.
+    tracker_station: bool = False       # shift by the station offset (dose target vs the demo scene)
+    probe_scene: int = 0                # probe only: build the env for this scene (reference stays domain)
     tracker_right: bool = False         # right wrist retarget to the tamper's layout (knob, put back)
     # Servo target: 'demo' = the demonstrator's basket trajectory (CPU MuJoCo); 'nominal' = the basket
     # trajectory of this tracker's own clean nominal-layout rollout in the batched Warp env.
@@ -278,8 +280,9 @@ class TrackerAudit(torch.nn.Module):
             self.scale = torch.ones(36,device=x.device)
             self.scale[14:] = self.cfg.residual_body_scale
         mu,value = self.net(x)
+        # Scene features start at 215: fork, fork_b, dose target (221:224), mat, ...
         base = tracker_base(self.ref,self.k,x[:,156:201][:,amo[:28]],self.layout,self.anchor,self.cfg,
-                            x[:,201:208],self.servo)
+                            x[:,201:208],self.servo,x[:,221:224]-self.ref['chute0'])
         self.k = self.k+1
         return shape(mu*self.scale+base,self.width),value
 
@@ -343,9 +346,19 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0):
         weight_r = (s((r-(k_on-170))/170)*(1-s((r-k_lift)/max(1,k_away-k_lift)))
                     +s((r-(k_back-30))/30)*(1-s((r-(k_off+30))/30)))
         weight_r = np.clip(weight_r,0,1)
+    # Station frame: the left arm after the grip (carry, seat, return to the mat), the right arm
+    # whenever it is not tamper-relative (button, tamping into the basket on the station mat).
+    grip_row = int(np.argmax(loads[:,:3].min(1)>.5))
+    ws = np.where(np.arange(rows)>=grip_row,1-weight,0.)
+    ws_r = 1-weight_r
+    d.qpos[:] = qpos[0]
+    mj.mj_kinematics(model,d)
+    site = model.site('dose_target')
+    chute0 = d.site_xpos[site.id].copy()
     return dict(goal=goal,pinv=pinv,wrist=wrist,weight=weight,anchor=qpos[0,-14:-7].copy(),
                 obj=qpos[:,-14:-7].copy(),tick=np.asarray(data['tick'][:rows]),
-                pinv_r=pinv_r,wrist_r=wrist_r,weight_r=weight_r,anchor_r=qpos[0,-7:].copy())
+                pinv_r=pinv_r,wrist_r=wrist_r,weight_r=weight_r,anchor_r=qpos[0,-7:].copy(),
+                ws=ws,ws_r=ws_r,chute0=chute0)
 
 
 def layout(pose,anchor,retarget):
@@ -389,7 +402,7 @@ def foreign_pairs(env,mask,top=8):
     return names.most_common(top)
 
 
-def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None):
+def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None):
     """Proportional command regulator toward the (retargeted) demonstrator goal of the next row.
 
     With pose and servo (n,7) state: closed-loop correction of the left arm toward the
@@ -404,6 +417,10 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None):
     twist = torch.cat((shift+torch.einsum('nij,nj->ni',R,lever)-lever,rotvec(R)),1)
     w = ref['weight'][k][:,None]
     target[:,14:21] += w*torch.einsum('nij,nj->ni',ref['pinv'][k],twist)
+    if cfg.tracker_station and station is not None:
+        twist = torch.cat((station,torch.zeros_like(station)),1)
+        target[:,14:21] += ref['ws'][k][:,None]*torch.einsum('nij,nj->ni',ref['pinv'][k],twist)
+        target[:,21:28] += ref['ws_r'][k][:,None]*torch.einsum('nij,nj->ni',ref['pinv_r'][k],twist)
     if len(lay)>2 and 'anchor_r' in ref:
         shift_r,R_r = lay[2],lay[3]
         a_r = ref['anchor_r']
@@ -417,6 +434,8 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None):
         w = ref['weight'][now][:,None]
         Rw = expmap(w*rotvec(R))
         goal_p = obj[:,:3]+w*(shift+torch.einsum('nij,nj->ni',R,obj[:,:3]-anchor[:3])-(obj[:,:3]-anchor[:3]))
+        if cfg.tracker_station and station is not None:
+            goal_p = goal_p+ref['ws'][now][:,None]*station
         goal_R = Rw@matrix(obj[:,3:7].double()).float()
         cur_R = matrix(pose[:,3:7].double()).float()
         e_rot = rotvec(goal_R@cur_R.transpose(1,2))
@@ -587,8 +606,9 @@ class Cycle2(Cycle):
             self.t_layout += (torch.where(pm,shift_r,0.),torch.where(pm[:,:,None],R_r,eye))
 
     def tracker_action(self):
+        station = (self.station.xyz[2]-self.t_ref['chute0']).expand(self.n,-1)
         return tracker_base(self.t_ref,self.t_k,self.prev[:,self.amo[:28]],self.t_layout,self.t_anchor,self.cfg,
-                            self.w.qpos[:,-14:-7],self.t_servo)
+                            self.w.qpos[:,-14:-7],self.t_servo,station)
 
     def set_retarget(self,constants):
         c = constants
@@ -1535,7 +1555,9 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
     torch.manual_seed(seed)
     with torch.cuda.stream(stream),wp.ScopedStream(wp.stream_from_torch(stream)):
         loaded = [load_bank(raw) for raw in banks]
-        env = Cycle2(worlds,loaded[0][0],cfg)
+        if cfg.probe_scene==17980086:
+            raise ValueError('Reserved evaluation scene')
+        env = Cycle2(worlds,cfg.probe_scene or loaded[0][0],cfg)
         from coforobo_h2 import drives
 
         from coforobo.env.bare import BareStation
