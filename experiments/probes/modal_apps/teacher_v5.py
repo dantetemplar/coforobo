@@ -10,6 +10,7 @@ import modal
 from experiments.probes.modal_apps.warp_runtime import collision_runtime, kernels, stock_runtime
 
 NAME = 'coforobo-teacher-v5'
+WORLDS = 2048
 app = modal.App(NAME)
 volume = modal.Volume.from_name(NAME,create_if_missing=True)
 root = Path('/runs')
@@ -19,7 +20,7 @@ if modal.is_local():
 
     from coforobo.packed_ccd import PACKED
     from experiments.probes.warp_epa import CONVEX, FILE, FLAT_HASH, STOP_HASHES
-    overlay = Path(os.environ.get('COFOROBO_EPA_OVERLAY','out/mjlab/epa/epa_guarded_flat'))
+    overlay = Path(os.environ.get('COFOROBO_EPA_OVERLAY','out/mjlab/epa/epa_guarded_flat_packed'))
     for file,expected in ((FILE,(STOP_HASHES['guarded'],)),(CONVEX,(FLAT_HASH,PACKED['collision_convex']))):
         if hashlib.sha256((overlay/file).read_bytes()).hexdigest() not in expected:
             raise ValueError('Teacher v5 requires --normals --stop guarded --flat')
@@ -42,20 +43,25 @@ def setup():
             path.symlink_to(Path('/app/h2/src/coforobo_h2/assets')/robot,target_is_directory=True)
 
 
+def check_training_worlds(worlds: int):
+    if worlds!=WORLDS:
+        raise ValueError(f'Teacher v5 PPO and evaluation require {WORLDS} worlds; use profile for sweeps')
+
+
 def gpu_job(timeout: int):
     return app.function(image=image,gpu='L4',cpu=2,memory=12288,volumes={'/warp-cache':kernels,'/runs':volume},
                         retries=0,max_containers=1,scaledown_window=10,timeout=timeout)
 
 
 @gpu_job(900)
-def benchmark(worlds: int=128,steps: int=30):
+def benchmark(worlds: int=WORLDS,steps: int=30):
     setup()
     from coforobo.expert.v5_train import run
     return run('benchmark',worlds,steps,1,4217)
 
 
 @gpu_job(1200)
-def profile(worlds: int=128,steps: int=30,trace: bool=False,large: bool=False):
+def profile(worlds: int=WORLDS,steps: int=30,trace: bool=False,large: bool=False):
     setup()
     from coforobo.expert.v5_profile import profile as measure
     if worlds==0:
@@ -91,35 +97,75 @@ def bc(samples: bytes,updates: int=200,seed: int=4217):
 
 
 @gpu_job(3600)
-def ppo(checkpoint: str,worlds: int=128,steps: int=90,updates: int=10,seed: int=4217):
+def ppo(checkpoint: str,worlds: int=WORLDS,steps: int=90,updates: int=10,seed: int=4217,budget_s: int=300):
+    import time
+    if not 1<=budget_s<=1800:
+        raise ValueError('Expected a training budget of 1..1800 seconds')
+    deadline = time.monotonic()+budget_s
     setup()
     from coforobo.expert.v5_train import run
     volume.reload()
-    return run('ppo',worlds,steps,updates,seed,root,checkpoint,volume.commit)
+    check_training_worlds(worlds)
+    return run('ppo',worlds,steps,updates,seed,root,checkpoint,volume.commit,deadline=deadline)
 
 
 @gpu_job(900)
-def evaluate(checkpoint: str,worlds: int=128,steps: int=90,seed: int=6319):
+def evaluate(checkpoint: str,worlds: int=WORLDS,steps: int=90,seed: int=6319):
     setup()
     from coforobo.expert.v5_train import run
     volume.reload()
+    check_training_worlds(worlds)
     return run('evaluate',worlds,steps,1,seed,root,checkpoint)
 
 
+@gpu_job(3600)
+def pilot(samples: bytes,budget_s: int=300):
+    """Soft budget including startup. Modal timeout is only a runaway-job guard."""
+    import time
+
+    if not 1<=budget_s<=1800:
+        raise ValueError('Expected a pilot budget of 1..1800 seconds')
+    started = time.monotonic()
+    deadline = started+budget_s
+    setup()
+    from coforobo.expert.v5_train import clone, run
+    warm = clone(samples,200,4217,root,volume.commit)
+    print('BC',warm,flush=True)
+    if time.monotonic()>=deadline:
+        return dict(bc=warm,stop_reason='time_budget_after_bc',seconds=time.monotonic()-started)
+    before = run('evaluate',WORLDS,30,1,6319,root,warm['checkpoint'])
+    print('BEFORE',before,flush=True)
+    # Reserve one deterministic evaluation and a fresh reset. Never cancel a
+    # running rollout, optimizer update, or volume commit to meet the target.
+    estimate = before['results'][0]['iteration_s']
+    train_until = deadline-max(15,1.5*estimate+5)
+    if time.monotonic()+1.5*estimate+5>=train_until:
+        return dict(bc=warm,before=before,stop_reason='time_budget_before_ppo',seconds=time.monotonic()-started)
+    train = run('ppo',WORLDS,30,100,4217,root,warm['checkpoint'],volume.commit,deadline=train_until)
+    after = run('evaluate',WORLDS,30,1,6319,root,train['results'][-1]['checkpoint'])
+    if before['results'][0]['initial_gap_m']!=after['results'][0]['initial_gap_m']:
+        raise RuntimeError('Evaluation starts differ')
+    return dict(bc=warm,before=before,train=train,after=after,seconds=time.monotonic()-started)
+
+
 @app.local_entrypoint()
-def main(action: str='help',worlds: int=128,steps: int=90,updates: int=10,checkpoint: str='',samples: str='',
-         trace: bool=False,large: bool=False):
+def main(action: str='help',worlds: int=WORLDS,steps: int=90,updates: int=10,checkpoint: str='',samples: str='',
+         trace: bool=False,large: bool=False,budget_s: int=300):
+    if action in ('ppo','evaluate'):
+        check_training_worlds(worlds)
     if action=='help':
-        print('Explicitly choose benchmark, profile, bc, ppo or evaluate. Fixed-base reach pilot only.')
+        print('Explicitly choose benchmark, profile, pilot, bc, ppo or evaluate. Fixed-base reach pilot only.')
         return
     if action=='benchmark':
         result = benchmark.remote(worlds,steps)
     elif action=='profile':
         result = profile.remote(worlds,steps,trace,large)
+    elif action=='pilot' and samples:
+        result = pilot.remote(Path(samples).read_bytes(),budget_s)
     elif action=='bc' and samples:
         result = bc.remote(Path(samples).read_bytes(),updates)
     elif action=='ppo' and checkpoint:
-        result = ppo.remote(checkpoint,worlds,steps,updates)
+        result = ppo.remote(checkpoint,worlds,steps,updates,budget_s=budget_s)
     elif action=='evaluate' and checkpoint:
         result = evaluate.remote(checkpoint,worlds,steps)
     else:

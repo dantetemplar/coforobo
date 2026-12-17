@@ -133,7 +133,12 @@ def collect(env,net,steps,explore):
     return (obs,actions,old,value,reward,bootstrap),start
 
 
-def run(action,worlds,steps,updates,seed,root=None,checkpoint='',commit=None):
+def finish_update(completed,requested,now,deadline,slowest):
+    """Stop only at an update boundary. Leave time to commit the final checkpoint."""
+    return completed>=requested or (deadline is not None and now+1.25*slowest+5>=deadline)
+
+
+def run(action,worlds,steps,updates,seed,root=None,checkpoint='',commit=None,*,deadline=None):
     import warp as wp
     limit = 4096 if 'collision_core' in FIXES else 512
     if (not 2<=worlds<=limit or not 3<=steps<=240 or not 1<=updates<=100 or
@@ -157,8 +162,9 @@ def run(action,worlds,steps,updates,seed,root=None,checkpoint='',commit=None):
         ready = time.monotonic()
         results = []
         count = worlds*sum(ticks(i) for i in range(steps))
+        slowest = 0.
         for i in range(updates):
-            torch.manual_seed(seed+offset+i)
+            torch.manual_seed(seed if action=='evaluate' else seed+offset+i)
             start = time.monotonic()
             batch,initial = collect(env,net,steps,action=='ppo')
             stream.synchronize()
@@ -170,10 +176,15 @@ def run(action,worlds,steps,updates,seed,root=None,checkpoint='',commit=None):
                 metrics['loss'] = update_policy(net,optimizer,batch)
             metrics['iteration_s'] = time.monotonic()-start
             results.append(metrics)
-            if action=='ppo' and ((i+1)%5==0 or i+1==updates):
+            slowest = max(slowest,metrics['iteration_s'])
+            final = finish_update(i+1,updates,time.monotonic(),deadline,slowest)
+            if action=='ppo' and ((i+1)%5==0 or final):
                 info = dict(runtime=env.runtime,seed=seed,worlds=worlds,steps=steps,parent=checkpoint,metrics=metrics.copy())
                 metrics['checkpoint'] = save(root,net,optimizer,'ppo',offset+i+1,info,commit)
                 print(metrics,flush=True)
+            if final:
+                break
         return dict(task=TASK,action=action,runtime=env.runtime,worlds=worlds,steps=steps,setup_s=ready-before,
-                    world_ticks=count*updates,wall_s=time.monotonic()-before,results=results,
+                    world_ticks=count*len(results),wall_s=time.monotonic()-before,results=results,
+                    stop_reason='time_budget' if len(results)<updates else 'updates',
                     peak_torch_bytes=torch.cuda.max_memory_allocated())

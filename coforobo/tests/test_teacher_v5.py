@@ -6,10 +6,16 @@ from pathlib import Path
 import torch
 
 from coforobo.expert.v5 import OBS, ActorCritic, observation, ticks
-from coforobo.expert.v5_train import advantages, load, log_prob, save, update_policy
+from coforobo.expert.v5_train import advantages, finish_update, load, log_prob, save, update_policy
 
 
 class TeacherV5Test(unittest.TestCase):
+    def test_budget_boundary(self):
+        self.assertFalse(finish_update(1,10,250.,300.,10.))
+        self.assertTrue(finish_update(2,10,285.,300.,10.))
+        self.assertFalse(finish_update(2,10,285.,None,10.))
+        self.assertTrue(finish_update(10,10,285.,None,10.))
+
     def test_schedule(self):
         self.assertEqual([ticks(i) for i in range(3)],[33,34,33])
         self.assertEqual(sum(ticks(i) for i in range(1800)),60000)

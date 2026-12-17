@@ -4,28 +4,31 @@
 
 ## Run
 
-From the repository root, build the opt-in overlay once if absent:
+**Modal PPO and evaluation are fixed at 2048 worlds per L4.** Only diagnostic jobs accept other sizes. The default Teacher v5 image uses packed CCD; other apps retain their own defaults. Build each missing overlay once from the repository root:
 
 ```sh
-.venv/bin/python -m experiments.probes.warp_epa out/mjlab/epa/epa_guarded_flat --normals --stop guarded --flat
+BASE=out/mjlab/epa/epa_guarded_flat
+OPT=out/mjlab/epa/epa_guarded_flat_packed
+test -d "$BASE" || .venv/bin/python -m experiments.probes.warp_epa "$BASE" --normals --stop guarded --flat
+test -d "$OPT" || .venv/bin/python -m experiments.probes.warp_packed "$BASE" "$OPT"
+export COFOROBO_EPA_OVERLAY="$OPT"
 export PYTHONPATH=.
 APP=experiments/probes/modal_apps/teacher_v5.py
 modal deploy "$APP"
 # Paid, bounded L4 jobs. No schedule. --worlds 0 only for the profile sweep.
 modal run "$APP" --action profile --worlds 0 --steps 30 --trace
-modal run "$APP" --action benchmark --worlds 256 --steps 30
+modal run "$APP" --action benchmark --worlds 2048 --steps 30
 ```
 
 The image and runtime reject stock or mismatched GJK, convex and flex kernels. The shared `coforobo-mjwarp41-kernels` volume persists JIT artifacts; the separate `coforobo-teacher-v5` volume stores BC/PPO checkpoints. CUDA graph capture combines step1, bias/velocity compensation, bounded servo targets, step2 and overflow checks. All worlds use the same scene model with independent initial tool positions, joint noise and policy samples. One CUDA stream, no GPU → CPU transfers inside the 1 kHz loop. Tick counts repeat 33/34/33. PPO uses synchronous fixed-duration windows starting from park with timeout bootstrapping. The sweep measures three updates per size after warmup and does not save weights. `--trace` samples one separate decision with CUPTI, not part of throughput timing.
 
-## Optional packed CCD (stock and guarded baselines remain unchanged)
+## Teacher v5 packed CCD (stock and guarded baselines remain unchanged)
 
 [PR #2057](https://github.com/google-deepmind/mujoco_warp/pull/2057) merge tree includes [#2076](https://github.com/google-deepmind/mujoco_warp/pull/2076). The builder checks source and result hashes. It keeps the original 4.1 mesh/material ABI, guarded GJK, the analytic flat-face branch in both dispatch paths, and passes the #1846 contact normal through the split queue. The original signed distance is needed to reconstruct the simplex before EPA. No mesh changes or reduced collision buffers.
 
 ```sh
 BASE=out/mjlab/epa/epa_guarded_flat
 OPT=out/mjlab/epa/epa_guarded_flat_packed
-.venv/bin/python -m experiments.probes.warp_packed "$BASE" "$OPT"
 # One bounded L4 sweep; does not replace the deployment or publish weights.
 COFOROBO_EPA_OVERLAY="$OPT" PYTHONPATH=. modal run experiments/probes/modal_apps/teacher_v5.py --action profile --worlds 0 --steps 30
 # Local, separate processes. Fresh filenames only.
@@ -47,7 +50,7 @@ The packed profile uses 512/1024/2048/4096 worlds; the baseline sweep remains 64
 | 2048 | 303,598 | 317,601 | 9,240 | 6.47 / 18.86 |
 | 4096 | OOM | 333,115 | 9,672 | — / 17.91 |
 
-Baseline 4096 failed allocating 5,813,305,344 bytes for multiccd_clipped. The clear gain is capacity; matched-size throughput changes are small and mixed. Use 2048 for development; 4096 improves PPO decisions/s by only 4.7% and doubles samples per update. Keep packed opt-in. BC/PPO checkpoints are bound to their actual kernel hashes.
+Baseline 4096 failed allocating 5,813,305,344 bytes for multiccd_clipped. The clear gain is capacity; matched-size throughput changes are small and mixed. PPO and evaluation use 2048 worlds; 4096 improves PPO decisions/s by only 4.7% and doubles samples per update. Packed is the Teacher v5 default only. BC/PPO checkpoints are bound to their actual kernel hashes.
 
 Local GTX 1650: 43,500 sorted points on 1,794 poses matched bit-for-bit. Turn2/3 tests against native: 4,891 grip, 1,074 fork and 200 button pair-frames without missed, extra or opposed contacts. Both direct flat-face and inverted rail regression tests passed, as did 18/18 short dynamic windows. Not full cycles. Raw reports: `out/mjlab/teacher-v5/packed/`.
 
@@ -57,12 +60,15 @@ Use **only explicitly assigned training episodes**. Do not mix held-out seeds. T
 
 ```sh
 .venv/bin/python -m experiments.probes.teacher_v5_data /tmp/train.npz "$TRAIN_EPISODE_1" "$TRAIN_EPISODE_2"
+# Single bounded smoke test: BC → paired before/after reach evaluation with PPO.
+modal run "$APP" --action pilot --samples /tmp/train.npz --budget-s 300
+# Or run the phases separately:
 modal run "$APP" --action bc --updates 200 --samples /tmp/train.npz
-modal run "$APP" --action ppo --checkpoint "$BC_ID" --worlds 256 --steps 90 --updates 10
-modal run "$APP" --action evaluate --checkpoint "$PPO_ID" --worlds 256 --steps 90
+modal run "$APP" --action ppo --checkpoint "$BC_ID" --worlds 2048 --steps 90 --updates 10
+modal run "$APP" --action evaluate --checkpoint "$PPO_ID" --worlds 2048 --steps 90
 ```
 
-Each save returns a fresh ID. Passing a PPO ID to `ppo` restores weights, optimizer and update count at a reset boundary. Keep seed and batch settings unchanged for continuation. Local GPU checks use `PYTHONPATH=out/mjlab/epa/epa_guarded_flat:. COFOROBO_ROBOT=h2 COFOROBO_SIM=mjlab COFOROBO_DEVICE=cuda:0 MUJOCO_GL=egl`.
+For pilot and PPO, 300 s is a soft target, not a kill timer. Do not interrupt a rollout, optimizer step or volume commit. After each PPO update reserve time for the next update using the slowest observed iteration plus a safety margin. On early exit save model and optimizer even off the periodic checkpoint boundary. Pilot may return the BC checkpoint alone if setup consumed the budget. The separate one-hour Modal timeout is a runaway guard. Each save returns a fresh ID. Passing a PPO ID to `ppo` restores weights, optimizer and update count at a reset boundary. Keep seed and batch settings unchanged for continuation. Local GPU checks use `PYTHONPATH=out/mjlab/epa/epa_guarded_flat:. COFOROBO_ROBOT=h2 COFOROBO_SIM=mjlab COFOROBO_DEVICE=cuda:0 MUJOCO_GL=egl`.
 
 ## Measurements (2026-12-17)
 
