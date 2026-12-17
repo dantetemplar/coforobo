@@ -1,6 +1,24 @@
-# Teacher v5 — GPU reach pilot
+# Teacher v5 — free-base cycle and isolated reach pilot
 
-`coforobo-teacher-v5` is an independent MLP with a 36-channel AMO interface, not Ψ₀. The implemented skill is **approach only**, with a fixed pelvis, 28 active hand/arm channels, held head/legs and no moving material. The last eight channels are masked, not used as joint angles. Reward is progress of the left hand mount toward the handle minus tool motion and action penalties. `evaluate` measures that proxy, **not grasp success or full-cycle physical success**. Free-base WBC, evolving coffee, full audit and the later curriculum in [the plan](../journal/2026-12-17-teacher-v5.md) are not implemented by this pilot.
+## Full cycle (experimental training, not certification)
+
+The Modal action **cycle** launches an independent 317-input MLP (272 physical inputs, 13 base coordinates/velocities, 12 tool velocities and 20 contact loads). No phase, time, seed, future action or visual pretrained weights are actor inputs. One AMO-36 node per decision at 30 Hz; original mesh colliders, packed Warp, 2048 lanes on L4. The eight base channels drive a local standing regulator, not a walking controller. Only the 28 recorded joint channels have BC targets.
+
+1. Prepare reset banks locally under the packed environment below. Use only train seeds. This re-integrates the scripted generator to recover the actual dynamic state. Only accepted trajectories yield banks. It does not publish LeRobot episodes. Keep the banks for reproducible resume.
+2. Each bank includes qpos, qvel, solver warm starts, previous applied controls, tactile/contact latches, switch counters, 812 loose columns, 7 compression depths, airborne packets and basket motion. Use the first scene for on-policy starts; additional banks supply BC examples only. Restore at 100 ms boundaries, never inject a later pose during a trial. Switch from nominal wrist commands to a bounded motor target using last applied control, bias and measured velocity.
+3. Three updates in four sample all 14 reset strata (approach through parking). Every fourth starts from empty hands and allows up to 60 s without a stage reset. Mask transitions after physical failures and bootstrap only timeouts. Randomize friction, command delay, hand disturbances, and on parking resets tool XY, tamper inertia/mass and arm posture. Counts of events observed in reset windows are **not** task completions.
+4. Dynamic payload, incoming packet flight, bed flux at 100 Hz and compression at 1 kHz are device-resident. Training approximation: count escaped mass immediately instead of simulating secondary deposition on the counter; invalid loaded tilts terminate rather than continuing avalanches. The final independent audit from parking uses the actual BareCell model, original hybrid-2 physics, 1 kHz checks and bare_score. A missing, failed or truncated audit is never a success.
+
+```sh
+COFOROBO_ROBOT=h2 COFOROBO_SIM=mjlab COFOROBO_DEVICE=cuda:0 COFOROBO_CCD_PACKED=1 MUJOCO_GL=egl PYTHONPATH=out/mjlab/epa/epa_guarded_flat_packed:. .venv/bin/python -m experiments.probes.v5_starts out/v5-starts 19 20 23
+PYTHONPATH=. modal run --detach experiments/probes/modal_apps/teacher_v5.py --action cycle --samples out/v5-starts/17980019.npz,out/v5-starts/17980020.npz,out/v5-starts/17980023.npz --budget-s 2400
+```
+
+The soft budget includes startup, BC and a reserve for the final judge. Volume coforobo-teacher-v5, directory cycle/<run-id>: metrics.jsonl, result.json, and update-NNNNN.pt at BC, every five PPO updates and final exit. To resume, pass the identical ordered banks and --checkpoint <run-id>/update-NNNNN.pt. Optimizer, model, input normalization, training step, bank digest and kernel identities are saved. The separate reach weights are incompatible.
+
+## Earlier fixed-base reach pilot
+
+`coforobo-teacher-v5` is an independent MLP with a 36-channel AMO interface, not Ψ₀. For the separate pilot, bc, ppo, benchmark, profile and evaluate actions the skill is **approach only**, with a fixed pelvis, 28 active hand/arm channels, held head/legs and no moving material. The last eight channels are masked, not used as joint angles. Reward is progress of the left hand mount toward the handle minus tool motion and action penalties. `evaluate` measures that proxy, **not grasp success or full-cycle physical success**. Free-base WBC, evolving coffee, full audit and the later curriculum in [the plan](../journal/2026-12-17-teacher-v5.md) are not implemented by this pilot.
 
 ## Teacher-only inputs (h2-fixed-reach-v2)
 

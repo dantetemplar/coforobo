@@ -148,15 +148,37 @@ def pilot(samples: bytes,budget_s: int=300):
     return dict(bc=warm,before=before,train=train,after=after,seconds=time.monotonic()-started)
 
 
+@gpu_job(3600)
+def cycle(banks: list[bytes],budget_s: int=2400,checkpoint: str=''):
+    """Free H2, all skills, no fixed-pelvis pilot fallback or dataset publishing."""
+    import re
+    import time
+    start = time.monotonic()
+    if not 1<=budget_s<=2400 or not banks or sum(map(len,banks))>64*1024**2:
+        raise ValueError('Invalid cycle job')
+    if checkpoint and not re.fullmatch(r'[0-9a-f]{32}/update-[0-9]{5}\.pt',checkpoint):
+        raise ValueError('Expected <run>/update-NNNNN.pt')
+    setup()
+    from coforobo.expert.cycle_train import train
+    volume.reload()
+    folder = root/'cycle'
+    result = train(banks[0],folder,volume.commit,worlds=WORLDS,seconds=max(1,budget_s-int(time.monotonic()-start)),
+                   resume=folder/checkpoint if checkpoint else None,qualify=True,additional=banks[1:])
+    return result
+
+
 @app.local_entrypoint()
 def main(action: str='help',worlds: int=WORLDS,steps: int=90,updates: int=10,checkpoint: str='',samples: str='',
          trace: bool=False,large: bool=False,budget_s: int=300):
-    if action in ('ppo','evaluate'):
+    if action in ('ppo','evaluate','cycle'):
         check_training_worlds(worlds)
     if action=='help':
-        print('Explicitly choose benchmark, profile, pilot, bc, ppo or evaluate. Fixed-base reach pilot only.')
+        print('Use cycle --samples BANK --budget-s 2400 for free H2. Other actions are fixed-base reach only.')
         return
-    if action=='benchmark':
+    if action=='cycle' and samples:
+        paths = [Path(p) for p in samples.split(',')]
+        result = cycle.remote([p.read_bytes() for p in paths],budget_s,checkpoint)
+    elif action=='benchmark':
         result = benchmark.remote(worlds,steps)
     elif action=='profile':
         result = profile.remote(worlds,steps,trace,large)
