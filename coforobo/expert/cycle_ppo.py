@@ -369,6 +369,7 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None):
     demonstrator's basket trajectory (faded layout transform), integrated in servo.
     """
     K = len(ref['goal'])
+    now = k.clamp_max(K-1)          # the observed state is row k of the reference
     k = (k+1).clamp_max(K-1)
     target = ref['goal'][k].clone()
     shift,R = lay
@@ -377,18 +378,21 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None):
     w = ref['weight'][k][:,None]
     target[:,14:21] += w*torch.einsum('nij,nj->ni',ref['pinv'][k],twist)
     if servo is not None and cfg.tracker_servo_from>0:
-        obj = ref['obj'][k]
+        # Compare with the reference basket of the same row: the next row's would be a constant lead
+        # during motion, integrated as an error (servo wind-up).
+        obj = ref['obj'][now]
+        w = ref['weight'][now][:,None]
         Rw = expmap(w*rotvec(R))
         goal_p = obj[:,:3]+w*(shift+torch.einsum('nij,nj->ni',R,obj[:,:3]-anchor[:3])-(obj[:,:3]-anchor[:3]))
         goal_R = Rw@matrix(obj[:,3:7].double()).float()
         cur_R = matrix(pose[:,3:7].double()).float()
         e_rot = rotvec(goal_R@cur_R.transpose(1,2))
         e_pos = goal_p-pose[:,:3]
-        arm = ref['wrist'][k]-obj[:,:3]
+        arm = ref['wrist'][now]-obj[:,:3]
         if not cfg.tracker_servo_rot:
             e_rot = torch.zeros_like(e_rot)
         v = e_pos+torch.cross(e_rot,arm,dim=1)
-        dq = cfg.tracker_servo_gain*torch.einsum('nij,nj->ni',ref['pinv'][k],torch.cat((v,e_rot),1))
+        dq = cfg.tracker_servo_gain*torch.einsum('nij,nj->ni',ref['pinv'][now],torch.cat((v,e_rot),1))
         dq = dq*(.01/dq.norm(dim=1,keepdim=True).clamp_min(.01))
         on = (k>=cfg.tracker_servo_from)[:,None]
         if cfg.tracker_servo_until>0:
