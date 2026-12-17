@@ -75,6 +75,7 @@ class Config:
     tool_xy: float = .03            # max portafilter/tamper shift at full curriculum level
     tool_yaw: float = math.radians(12.)
     ramp: int = 30                  # updates to reach the full layout amplitude
+    ramp_frac: float = 0.           # >0: amplitude grows 0 -> 1 over this fraction of the run time
     eval_steps: int = 330           # 11 s from parking (the demonstrator lifts at ~7-11 s)
     eval_xy: float = .02
     eval_yaw: float = math.radians(8.)
@@ -97,6 +98,7 @@ class Config:
     # inverse map, so the demonstrator's finger motion is reproduced exactly.
     hand_deadband: float = .08
     hand_label_tol: float = .02     # |label| below this is a hold (alignment noise), mapped to 0
+    nominal_eval: bool = False      # also evaluate at the scene's own tool layout (no shift)
 
 
 def shape(a,width):
@@ -515,13 +517,16 @@ def viability(env,starts,steps=60):
 
 
 @torch.no_grad()
-def evaluate(env,starts,net,cfg):
-    """Deterministic, from parking, fixed tool layouts (same RNG stream every call)."""
+def evaluate(env,starts,net,cfg,nominal=False):
+    """Deterministic, from parking, fixed tool layouts (same RNG stream every call).
+
+    nominal: tools at the scene's own layout (no shift/turn); physics randomization unchanged.
+    """
     state = torch.cuda.get_rng_state()
     cpu = torch.get_rng_state()
     torch.manual_seed(EVAL_SEED)
     saved = (env.cfg.tool_xy,env.cfg.tool_yaw)
-    env.cfg.tool_xy,env.cfg.tool_yaw = cfg.eval_xy,cfg.eval_yaw
+    env.cfg.tool_xy,env.cfg.tool_yaw = (0.,0.) if nominal else (cfg.eval_xy,cfg.eval_yaw)
     budget = env.budget.clone()
     env.budget.zero_()
     try:
@@ -644,6 +649,11 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
         before = evaluate(env,starts,net,cfg)
         t_eval = time.monotonic()-t_eval
         log(dict(evaluation='initial',update=0,eval_s=round(t_eval,1),**before))
+        if cfg.nominal_eval:
+            t0 = time.monotonic()
+            before_nominal = evaluate(env,starts,net,cfg,nominal=True)
+            t_eval += time.monotonic()-t0
+            log(dict(evaluation='initial_nominal',update=0,**before_nominal))
         last = save(0)
         # Always leave time for the paired final evaluation (and the audit when requested).
         reserve = 1.3*t_eval+(240 if qualify else 30)
@@ -665,8 +675,8 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
             update += 1
             tick = now
             torch.manual_seed(seed+update)
-            level = min(1.,.25+.75*update/cfg.ramp)
             frac = (now-start)/seconds
+            level = min(1.,frac/cfg.ramp_frac) if cfg.ramp_frac>0 else min(1.,.25+.75*update/cfg.ramp)
             budget = cfg.contact_budget*float(np.clip((cfg.strict_at-frac)/(cfg.strict_at-cfg.relax_until),0.,1.))
             env.budget.fill_(budget)
             trial = update%cfg.trial_every==0
@@ -729,9 +739,13 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
             last = save(update)
         after = evaluate(env,starts,net,cfg)
         log(dict(evaluation='final',update=update,**after))
+        if cfg.nominal_eval:
+            after_nominal = evaluate(env,starts,net,cfg,nominal=True)
+            log(dict(evaluation='final_nominal',update=update,**after_nominal))
         report = dict(task=TASK,label=label,run=folder.name,checkpoint=last,updates=update,transitions=transitions,
                       discarded_batches=discarded,
-                      initial=before,final=after,bc_mse=mse,bc_seeds=seeds,certified=False,
+                      initial=before,final=after,bc_mse=mse,
+                      nominal=dict(initial=before_nominal,final=after_nominal) if cfg.nominal_eval else None,bc_seeds=seeds,certified=False,
                       elapsed_s=time.monotonic()-start)
         if qualify and deadline-time.monotonic()>30:
             from coforobo.expert.cycle_audit import audit
@@ -742,6 +756,40 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
         commit()
         return report
 
+
+
+@torch.no_grad()
+def pairs(env,starts,net,cfg,steps=240):
+    """Non-whitelisted contact pairs (body names) of the deterministic policy from parking."""
+    m = env.m
+    d = env.w.sim.wp_data
+    lookup = wp.to_torch(env.contacts.lookup)
+    geom = wp.to_torch(d.contact.geom)
+    world = wp.to_torch(d.contact.worldid)
+    nacon = wp.to_torch(d.nacon)
+    counts = np.zeros(len(STRATA),dtype=int)
+    counts[0] = env.n
+    s,strata = starts.sample(counts)
+    x = env.reset_mixed(s,strata==0,1.,1.)
+    seen = {}
+    budget = env.budget.clone()
+    env.budget.fill_(1e9)
+    try:
+        for t in range(steps):
+            x,_,_,_ = env.step2(net(x)[0])
+            k = int(nacon[0])
+            g = geom[:k].long()
+            ok = (g>=0).all(1)
+            g,wid = g[ok],world[:k][ok].long()
+            bad = lookup[g[:,0],g[:,1]]==20
+            for (a,b),w in zip(g[bad].tolist(),wid[bad].tolist(),strict=True):
+                key = '/'.join(sorted((m.body(int(m.geom_bodyid[a])).name,m.body(int(m.geom_bodyid[b])).name)))
+                entry = seen.setdefault(key,{'worlds':set(),'first':t})
+                entry['worlds'].add(w)
+    finally:
+        env.budget.copy_(budget)
+    return {k:dict(worlds=len(v['worlds']),first=v['first']) for k,v in
+            sorted(seen.items(),key=lambda kv:-len(kv[1]['worlds']))[:25]}
 
 
 @torch.no_grad()
@@ -774,6 +822,10 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             out['bc_mse'] = clone(net,bank,cfg)
         counts = np.full(len(STRATA),env.n//len(STRATA))
         counts[0] += env.n-counts.sum()
+        if 'pairs' in modes:
+            out['pairs'] = pairs(env,starts,net,cfg)
+            print('PAIRS',json.dumps(out['pairs']),flush=True)
+            modes = tuple(m for m in modes if m!='pairs')
         for mode in modes:
             torch.manual_seed(seed)
             s,strata = starts.sample(counts)
