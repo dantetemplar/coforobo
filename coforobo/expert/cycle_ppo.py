@@ -329,6 +329,27 @@ def expmap(v):
     return I+torch.sin(a)[:,None,None]*K+(1-torch.cos(a))[:,None,None]*(K@K)
 
 
+def foreign_pairs(env,mask,top=8):
+    """Most frequent non-whitelisted contact body pairs in the masked worlds (probe diagnostics)."""
+    from collections import Counter
+    d = env.w.sim.wp_data
+    c = d.contact
+    n = int(wp.to_torch(d.nacon)[0])
+    g = wp.to_torch(c.geom)[:n].long()
+    w = wp.to_torch(c.worldid)[:n].long()
+    lk = wp.to_torch(env.contacts.lookup)
+    ok = (g.min(1).values>=0)&(w>=0)
+    g,w = g[ok],w[ok]
+    sel = (lk[g[:,0],g[:,1]]==20)&mask[w]
+    m = env.m
+    names = Counter()
+    for a,b in g[sel].cpu().numpy().tolist():
+        x = m.body(int(m.geom_bodyid[a])).name+':'+m.geom(a).name
+        y = m.body(int(m.geom_bodyid[b])).name+':'+m.geom(b).name
+        names[' | '.join(sorted((x,y)))] += 1
+    return names.most_common(top)
+
+
 def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None):
     """Proportional command regulator toward the (retargeted) demonstrator goal of the next row.
 
@@ -357,6 +378,7 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None):
         dq = dq*(.01/dq.norm(dim=1,keepdim=True).clamp_min(.01))
         on = (k>=cfg.tracker_servo_from)[:,None]
         servo.copy_(torch.where(on,servo+dq,0.))
+        ref['_err'] = (e_pos.norm(dim=1),e_rot.norm(dim=1),servo.norm(dim=1))
         target[:,14:21] += servo
     b = torch.zeros(len(k),36,device=command.device)
     b[:,:28] = ((target-command)/.1).clamp(-1,1)
@@ -1501,11 +1523,20 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             snap = torch.zeros(env.n,len(fields),device=env.dev)
             beta = 1. if 'pink' in mode else 2. if 'red' in mode else 0.
             eps = colored(T,env.n,36,beta,env.dev)
+            from collections import Counter
+            pairs_seen = Counter()
+            servo_trace = []
             for t in range(T):
                 env.step2(keep*eps[t])
                 first = torch.where((first<0)&env.latched,t/30.,first)
                 now = (died<0)&env.bad
                 died = torch.where(now,t/30.,died)
+                if (now&(env.cause==CAUSES.index('contact'))).any():
+                    for k_,v_ in foreign_pairs(env,now&(env.cause==CAUSES.index('contact'))):
+                        pairs_seen[k_] += v_
+                if t%15==14 and '_err' in env.t_ref and (~env.bad).any():
+                    al = ~env.bad
+                    servo_trace.append([round((t+1)/30,1)]+[round(float(e[al].median()),4) for e in env.t_ref['_err']])
                 if now.any():
                     L = env.contacts.loads
                     st = env.status
@@ -1537,7 +1568,7 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
                 m = (env.cause==i)&(died>=0)
                 if m.any():
                     at_death[name] = dict(zip(fields,[round(float(x),4) for x in snap[m].median(0).values],strict=True))
-            out[mode] = dict(at_death=at_death,alive=float(ok.float().mean()),alive_at=alive_at,
+            out[mode] = dict(at_death=at_death,foreign=pairs_seen.most_common(10),servo_trace=servo_trace,alive=float(ok.float().mean()),alive_at=alive_at,
                              rates=dict(zip(EVENTS,np.round(env.latched.float().mean(0).cpu().numpy(),4).tolist(),strict=True)),
                              median_s=when,died_quantiles=cause_time,
                              chute_dist_alive=[round(float(q),4) for q in torch.quantile(chute[ok],torch.tensor([.1,.5,.9],device=env.dev))] if ok.any() else None,
