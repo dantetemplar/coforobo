@@ -428,7 +428,7 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None,
     now = k.clamp_max(K-1)          # the observed state is row k of the reference
     k = (k+1).clamp_max(K-1)
     target = ref['goal'][k].clone()
-    shift,R = lay
+    shift,R = lay[0],lay[1]
     lever = ref['wrist'][k]-anchor[:3]
     twist = torch.cat((shift+torch.einsum('nij,nj->ni',R,lever)-lever,rotvec(R)),1)
     w = ref['weight'][k][:,None]
