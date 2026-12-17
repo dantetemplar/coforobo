@@ -153,6 +153,9 @@ class Config:
     # the grip is lost in the carry. Finger noise is absorbed by the dead zone.
     log_std_body: float = 0.
     log_std_min: float = -4.6
+    # Colored exploration noise (Hollenstein et al. 2024, colored noise in PPO): per-world unit-variance
+    # noise with power spectrum 1/f^beta along the rollout (0: white). The marginal stays N(mu, sigma).
+    noise_beta: float = 0.
 
 
 def shape(a,width):
@@ -752,6 +755,18 @@ class Starts:
         return s,strata
 
 
+def colored(steps,n,d,beta,device):
+    """Unit-variance Gaussian sequences (steps, n, d) with a 1/f^beta power spectrum along time."""
+    if beta<=0:
+        return torch.randn(steps,n,d,device=device)
+    f = torch.fft.rfftfreq(steps,device=device)
+    f[0] = f[1]
+    scale = f**(-beta/2)
+    spec = torch.complex(torch.randn(len(f),n,d,device=device),torch.randn(len(f),n,d,device=device))*scale[:,None,None]
+    x = torch.fft.irfft(spec,n=steps,dim=0)
+    return x/x.std(0,keepdim=True).clamp_min(1e-6)
+
+
 def gae(reward,value,terminal,following,gamma,lam):
     adv = torch.empty_like(reward)
     carry = torch.zeros_like(following)
@@ -770,9 +785,10 @@ def rollout(env: Cycle2,starts: Starts,net,counts,steps,level,cfg,explore=True,r
     rows = []
     total = x.new_zeros(env.n)
     gained = torch.zeros(env.n,len(EVENTS),dtype=torch.bool,device=env.dev)
+    eps = colored(steps,env.n,36,cfg.noise_beta,env.dev) if explore else None
     for i in range(steps):
         mu,value = net(x)
-        a = mu+net.log_std.exp()*torch.randn_like(mu) if explore else mu
+        a = mu+net.log_std.exp()*eps[i] if explore else mu
         valid = ~env.bad
         nxt,r,done,new = env.step2(a)
         total += r
@@ -1410,9 +1426,11 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             modes = tuple(m for m in modes if not m.startswith('field_'))
         for mode in [m for m in modes if m.startswith('track_')]:
             # Scripted tracker alone (no policy) from parking for eval_steps decisions.
-            level,rand = (1.,1.) if mode.startswith('track_full') else dict(track_clean=(0.,0.),track_physics=(0.,1.))[mode]
+            level,rand = (1.,1.) if mode.startswith('track_full') else dict(track_clean=(0.,0.),track_physics=(0.,1.),
+                                                                            track_cycle=(0.,0.),track_cycle_physics=(0.,1.))[mode]
             # Exploration-noise sensitivity: N(0, 0.01) on all action dims or on one group.
-            group = dict(track_full_noise=(0,36),track_full_noise_hands=(0,14),track_full_noise_arms=(14,28),
+            group = dict(track_full_noise=(0,36),track_full_pink=(0,36),track_full_pink_body=(14,36),
+                         track_full_red_body=(14,36),track_full_noise_hands=(0,14),track_full_noise_arms=(14,28),
                          track_full_noise_stance=(28,36)).get(mode)
             keep = torch.zeros(36,device=env.dev)
             if group:
@@ -1428,10 +1446,26 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             first = torch.full((env.n,len(EVENTS)),-1.,device=env.dev)
             died = torch.full((env.n,),-1.,device=env.dev)
             alive_at = {}
+            fields = ('pad','travel','grip_min','support','mat','mat7','l9_11','peak','base_z','chute','tilt_deg',
+                      'height','foreign','bed_bad','bed_lost','picked','pressed','dose','stable','returned')
+            snap = torch.zeros(env.n,len(fields),device=env.dev)
+            beta = 1. if 'pink' in mode else 2. if 'red' in mode else 0.
+            eps = colored(T,env.n,36,beta,env.dev)
             for t in range(T):
-                env.step2(keep*torch.randn(env.n,36,device=env.dev))
+                env.step2(keep*eps[t])
                 first = torch.where((first<0)&env.latched,t/30.,first)
-                died = torch.where((died<0)&env.bad,t/30.,died)
+                now = (died<0)&env.bad
+                died = torch.where(now,t/30.,died)
+                if now.any():
+                    L = env.contacts.loads
+                    st = env.status
+                    tilt = torch.rad2deg(torch.acos((1-2*(env.pose[:,4:6]**2).sum(1)).clamp(-1,1)))
+                    v = torch.stack((L[:,5],env.w.qpos[:,env.station.travel],L[:,:3].amin(1),L[:,3:5].sum(1),
+                                     L[:,6]+L[:,7],L[:,7],L[:,9:12].sum(1),env.peak,env.w.qpos[:,2],
+                                     (env.pose[:,:3]-env.chute).norm(dim=1),tilt,env.pose[:,2]-env.ref[:,2],L[:,20],
+                                     env.bed.bad.float(),env.bed.lost.float(),st[:,0].float(),st[:,1].float(),
+                                     st[:,2].float(),st[:,3].float(),st[:,4].float()),1)
+                    snap = torch.where(now[:,None],v,snap)
                 if (t+1)%150==0:
                     alive_at[(t+1)//30] = round(float((~env.bad).float().mean()),4)
             env.check()
@@ -1448,7 +1482,12 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
                 if m.any():
                     cause_time[name] = [round(float(q),2) for q in torch.quantile(died[m],torch.tensor([.1,.5,.9],device=env.dev))]
             chute = (env.pose[:,:3]-env.chute).norm(dim=1)
-            out[mode] = dict(alive=float(ok.float().mean()),alive_at=alive_at,
+            at_death = {}
+            for i,name in enumerate(CAUSES):
+                m = (env.cause==i)&(died>=0)
+                if m.any():
+                    at_death[name] = dict(zip(fields,[round(float(x),4) for x in snap[m].median(0).values],strict=True))
+            out[mode] = dict(at_death=at_death,alive=float(ok.float().mean()),alive_at=alive_at,
                              rates=dict(zip(EVENTS,np.round(env.latched.float().mean(0).cpu().numpy(),4).tolist(),strict=True)),
                              median_s=when,died_quantiles=cause_time,
                              chute_dist_alive=[round(float(q),4) for q in torch.quantile(chute[ok],torch.tensor([.1,.5,.9],device=env.dev))] if ok.any() else None,
