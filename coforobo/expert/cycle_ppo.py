@@ -627,7 +627,10 @@ class Cycle2(Cycle):
         if path is not None and path.exists():
             obj = torch.load(path,map_location=self.dev)
             if len(obj)<K:
-                raise ValueError('Nominal basket trajectory is shorter than the reference')
+                # The servo reads the nominal only inside its window; later rows are never used.
+                if not 0<cfg.tracker_servo_until<len(obj):
+                    raise ValueError('Nominal basket trajectory is shorter than the reference')
+                obj = torch.cat((obj,obj[-1:].expand(K-len(obj),-1)))
             self.t_ref['obj'] = obj[:K].to(self.dev)
             return -1
         servo,self.cfg = cfg.tracker_servo_from,replace(cfg,tracker_servo_from=0)
