@@ -163,6 +163,11 @@ class Config:
     # moved by the same faded layout transform]. 0: off.
     tracker_servo_from: int = 0
     tracker_servo_gain: float = .3
+    tracker_servo_rot: bool = True      # False: position only (the basket pivots in the compliant grip)
+    tracker_servo_leak: float = 0.      # per-decision decay of the integrated correction (anti wind-up)
+    tracker_servo_cap: float = 1.       # max joint-space norm of the integrated correction (rad)
+    tracker_servo_until: int = 0        # >0: no new correction from this row; it decays by servo_after
+    tracker_servo_after: float = .05
     # Residual actions are scaled before they are added to the base (policy units keep sigma ~0.01):
     # arms and stance need ~20x smaller corrections than the fingers' dead-zone interface.
     residual_body_scale: float = 1.
@@ -373,11 +378,21 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None):
         e_rot = rotvec(goal_R@cur_R.transpose(1,2))
         e_pos = goal_p-pose[:,:3]
         arm = ref['wrist'][k]-obj[:,:3]
+        if not cfg.tracker_servo_rot:
+            e_rot = torch.zeros_like(e_rot)
         v = e_pos+torch.cross(e_rot,arm,dim=1)
         dq = cfg.tracker_servo_gain*torch.einsum('nij,nj->ni',ref['pinv'][k],torch.cat((v,e_rot),1))
         dq = dq*(.01/dq.norm(dim=1,keepdim=True).clamp_min(.01))
         on = (k>=cfg.tracker_servo_from)[:,None]
-        servo.copy_(torch.where(on,servo+dq,0.))
+        if cfg.tracker_servo_until>0:
+            late = (k>=cfg.tracker_servo_until)[:,None]
+            dq = torch.where(late,0.,dq)
+            leak = torch.where(late,cfg.tracker_servo_after,cfg.tracker_servo_leak)
+        else:
+            leak = cfg.tracker_servo_leak
+        nxt = servo*(1-leak)+dq
+        nxt = nxt*(cfg.tracker_servo_cap/nxt.norm(dim=1,keepdim=True).clamp_min(cfg.tracker_servo_cap))
+        servo.copy_(torch.where(on,nxt,0.))
         ref['_err'] = (e_pos.norm(dim=1),e_rot.norm(dim=1),servo.norm(dim=1))
         target[:,14:21] += servo
     b = torch.zeros(len(k),36,device=command.device)
@@ -1519,7 +1534,9 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             died = torch.full((env.n,),-1.,device=env.dev)
             alive_at = {}
             fields = ('pad','travel','grip_min','support','mat','mat7','l9_11','peak','base_z','chute','tilt_deg',
-                      'height','foreign','bed_bad','bed_lost','picked','pressed','dose','stable','returned')
+                      'height','foreign','bed_bad','bed_lost','picked','pressed','dose','stable','returned',
+                      'base_dxy','base_dyaw_deg','pushed')
+            base0 = env.w.qpos[:,:7].clone()
             snap = torch.zeros(env.n,len(fields),device=env.dev)
             beta = 1. if 'pink' in mode else 2. if 'red' in mode else 0.
             eps = colored(T,env.n,36,beta,env.dev)
@@ -1545,7 +1562,11 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
                                      L[:,6]+L[:,7],L[:,7],L[:,9:12].sum(1),env.peak,env.w.qpos[:,2],
                                      (env.pose[:,:3]-env.chute).norm(dim=1),tilt,env.pose[:,2]-env.ref[:,2],L[:,20],
                                      env.bed.bad.float(),env.bed.lost.float(),st[:,0].float(),st[:,1].float(),
-                                     st[:,2].float(),st[:,3].float(),st[:,4].float()),1)
+                                     st[:,2].float(),st[:,3].float(),st[:,4].float(),
+                                     (env.w.qpos[:,:2]-base0[:,:2]).norm(dim=1),
+                                     torch.rad2deg(rotvec(matrix(env.w.qpos[:,3:7].double()).float()
+                                                          @matrix(base0[:,3:7].double()).float().transpose(1,2))[:,2]).abs(),
+                                     (env.push.norm(dim=1)>0).float()),1)
                     snap = torch.where(now[:,None],v,snap)
                 if (t+1)%150==0:
                     alive_at[(t+1)//30] = round(float((~env.bad).float().mean()),4)
@@ -1568,6 +1589,10 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
                 m = (env.cause==i)&(died>=0)
                 if m.any():
                     at_death[name] = dict(zip(fields,[round(float(x),4) for x in snap[m].median(0).values],strict=True))
+            al = ~env.bad
+            out[mode+'_alive_base'] = dict(dxy=[round(float(q),4) for q in torch.quantile((env.w.qpos[:,:2]-base0[:,:2]).norm(dim=1)[al],torch.tensor([.5,.9,.99],device=env.dev))] if al.any() else None,
+                                           pushed=round(float((env.push.norm(dim=1)>0).float()[al].mean()),3) if al.any() else None)
+            print('BASE',mode,json.dumps(out[mode+'_alive_base']),flush=True)
             out[mode] = dict(at_death=at_death,foreign=pairs_seen.most_common(10),servo_trace=servo_trace,alive=float(ok.float().mean()),alive_at=alive_at,
                              rates=dict(zip(EVENTS,np.round(env.latched.float().mean(0).cpu().numpy(),4).tolist(),strict=True)),
                              median_s=when,died_quantiles=cause_time,
