@@ -91,6 +91,41 @@ class Config:
     relax_until: float = .4
     strict_at: float = .85
     viable: float = .5              # drop bank strata whose hold-still survival (2 s) is below this
+    # Finger channels (AMO 0:14) are integrated goal deltas: a 0.003 rad/decision random walk
+    # opens a carried grip within 0.3 s. A dead zone makes small commands (noise, BC bias)
+    # hold the fingers; deliberate motion passes with the zone subtracted. BC labels get the
+    # inverse map, so the demonstrator's finger motion is reproduced exactly.
+    hand_deadband: float = .08
+    hand_label_tol: float = .02     # |label| below this is a hold (alignment noise), mapped to 0
+
+
+def shape(a,width):
+    """Dead zone on the 14 finger channels; arm and stance channels pass unchanged."""
+    if width<=0:
+        return a
+    h = a[:,:14]
+    return torch.cat((torch.sign(h)*(h.abs()-width).clamp_min(0.),a[:,14:]),1)
+
+
+def unshape(y,width,tol):
+    """Inverse of shape for supervised finger labels."""
+    if width<=0:
+        return y
+    h = y[:,:14]
+    h = torch.where(h.abs()>tol,h+width*torch.sign(h),0.)
+    return torch.cat((h,y[:,14:]),1)
+
+
+class Shaped(torch.nn.Module):
+    """Deterministic policy with the training action interface, for the held-out audit."""
+
+    def __init__(self,net,width):
+        super().__init__()
+        self.net,self.width = net,width
+
+    def forward(self,x):
+        mu,value = self.net(x)
+        return shape(mu,self.width),value
 
 
 def quat_mul(a,b):
@@ -254,7 +289,7 @@ class Cycle2(Cycle):
     def step2(self,a):
         was = self.bad.clone()
         before = self.contact_ms.clone()
-        obs,r,done = self.step(a)
+        obs,r,done = self.step(shape(a,self.cfg.hand_deadband))
         self.bad |= self.broken
         done = self.bad.clone()
         obs = torch.where(self.broken[:,None],0.,obs)
@@ -546,6 +581,8 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
                     # Extra scenes: supervised rows only. Never restore their contact states here.
                     bank.x = torch.cat((bank.x,part.x))
                     bank.y = torch.cat((bank.y,part.y))
+        if bank is not None:
+            bank.y = unshape(bank.y,cfg.hand_deadband,cfg.hand_label_tol)
         starts = Starts(env,bank)
         hold = {}
         if bank is not None and cfg.viable>0:
@@ -601,6 +638,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
         curriculum = Curriculum(STRATA,starts.available,cfg.frontier,cfg.promote)
         log(dict(task=TASK,label=label,run=folder.name,domain=domain,bc_seeds=seeds,worlds=worlds,bc_mse=mse,
                  bc_rows=0 if bank is None else len(bank.x),config=asdict(cfg),hold=hold,
+                 hand_label_moving=None if bank is None else float((bank.y[:,:14]!=0).float().mean()),
                  strata=[n for n,a in zip(STRATA,starts.available,strict=True) if a]))
         t_eval = time.monotonic()
         before = evaluate(env,starts,net,cfg)
@@ -697,7 +735,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
                       elapsed_s=time.monotonic()-start)
         if qualify and deadline-time.monotonic()>30:
             from coforobo.expert.cycle_audit import audit
-            judge = audit(net,17980086,deadline)
+            judge = audit(Shaped(net,cfg.hand_deadband),17980086,deadline)
             report.update(audit=judge,certified=judge['physical'],elapsed_s=time.monotonic()-start)
             log(dict(audit=judge))
         (folder/'result.json').write_text(json.dumps(report,indent=2))
@@ -707,7 +745,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
 
 
 @torch.no_grad()
-def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217):
+def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','replay','policy')):
     """Per stratum: who survives a reset followed by (hold | demonstrator replay | BC policy), and why not."""
     out = {}
     wp.init()
@@ -726,6 +764,7 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217):
         if 'motor_goal' not in data:
             data['motor_goal'] = align(model,data)
         bank = Bank(env,data,bins,None)
+        bank.y = unshape(bank.y,cfg.hand_deadband,cfg.hand_label_tol)
         out['bank_keys'] = sorted(bank.data)
         out['rows'] = len(bank.y)
         starts = Starts(env,bank)
@@ -735,16 +774,31 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217):
             out['bc_mse'] = clone(net,bank,cfg)
         counts = np.full(len(STRATA),env.n//len(STRATA))
         counts[0] += env.n-counts.sum()
-        for mode in ('hold','replay','policy'):
+        for mode in modes:
             torch.manual_seed(seed)
             s,strata = starts.sample(counts)
             rows = starts.rows.clone()
-            x = env.reset_mixed(s,strata==0,0.,0.)
+            rand = 1. if mode in ('hold_rand','noise_rand') else 0.
+            x = env.reset_mixed(s,strata==0,rand,rand)
+            if mode=='hold_nopush':
+                env.push.zero_()
+                env.delay.zero_()
             # Contacts at the reset itself (before any tick): loads are restored from the bank.
             first = torch.full((env.n,),steps,device=env.dev)
+            fingers = []
             for t in range(steps):
-                if mode=='hold':
+                if mode.startswith('hold'):
                     a = torch.zeros(env.n,36,device=env.dev)
+                elif mode.startswith('noise'):
+                    a = .03*torch.randn(env.n,36,device=env.dev)
+                    part = dict(noise_hands=(0,14),noise_arms=(14,28),noise_stance=(28,36),
+                                noise_left=(0,7)).get(mode)
+                    if part:
+                        keep = torch.zeros(36,device=env.dev)
+                        keep[part[0]:part[1]] = 1
+                        a = a*keep
+                    if mode=='noise_small':
+                        a = a*.1
                 elif mode=='replay':
                     a = torch.zeros(env.n,36,device=env.dev)
                     ids = (rows+t).clamp(0,len(bank.y)-1)
@@ -753,6 +807,7 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217):
                     a = net(x)[0]
                 x,_,done,_ = env.step2(a)
                 first = torch.where(done&(first==steps),t,first)
+                fingers.append(env.contacts.loads[:,:3].clone())
             env.check()
             res = {}
             cause = env.cause.cpu().numpy()
@@ -762,7 +817,8 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217):
             for i,name in enumerate(STRATA):
                 mask = st==i
                 c = np.bincount(cause[mask],minlength=len(CAUSES))
-                res[name] = dict(n=int(mask.sum()),alive=round(float((~env.bad).cpu().numpy()[mask].mean()),3),
+                f0 = fingers[0][torch.as_tensor(mask,device=env.dev)]
+                res[name] = dict(n=int(mask.sum()),finger_N_step0=np.round(f0.median(0).values.cpu().numpy(),2).tolist(),alive=round(float((~env.bad).cpu().numpy()[mask].mean()),3),
                                  first_fail_median=float(np.median(fi[mask])),
                                  causes={k:int(v) for k,v in zip(CAUSES,c,strict=True) if v and k!='alive'})
             out[mode] = res

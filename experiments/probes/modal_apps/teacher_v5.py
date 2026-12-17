@@ -228,7 +228,7 @@ def cycle2(mode: str='bc',budget_s: int=3600,label: str='',overrides: str='{}'):
     cfg = dataclasses.replace(Config(bc=mode=='bc'),**json.loads(overrides))
     print('BANKS',[p.stem for p in paths],'CONFIG',dataclasses.asdict(cfg),flush=True)
     if mode=='probe':
-        return probe(banks,cfg)
+        return probe(banks,cfg,modes=tuple(label.split(',')) if label else ('hold','replay','policy'))
     return train(banks,root/'cycle2',volume.commit,cfg,seconds=max(60,budget_s-int(time.monotonic()-start)),
                  label=label or mode)
 
