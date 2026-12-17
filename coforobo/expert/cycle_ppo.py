@@ -129,6 +129,10 @@ class Config:
     # initial height (or at reset if the basket is already picked).
     field: bool = False
     field_lift: float = .115
+    # Linearized cycle_retarget: the field acts in the nominal tool frame; the left wrist goal is
+    # carried to the observed basket pose by a per-episode joint offset J+ [shift + w x (p*-a); w]
+    # (J at the demonstrator's first grip), faded in with distance from parking and out with lift.
+    retarget: bool = False
 
 
 def shape(a,width):
@@ -170,20 +174,40 @@ class FieldResidual(Policy):
 class FieldAudit(torch.nn.Module):
     """FieldResidual on raw audit observations: field state from the first observation."""
 
-    def __init__(self,net,amo,lift,width):
+    def __init__(self,net,amo,lift,width,env=None):
         super().__init__()
         self.net,self.lift,self.width = net,lift,width
         self.register_buffer('amo',torch.as_tensor(amo))
         self.initial = None
+        # Retarget constants and the nominal context come from the training env (domain scene).
+        self.env = env if env is not None and getattr(env,'r',None) is not None else None
 
     def forward(self,x):
         from experiments.probes.cycle_field import scene
         prev,pose = x[:,156:201][:,self.amo.to(x.device)],x[:,201:208]
+        e = self.env
         if self.initial is None:
             self.initial,self.context,self.z0 = prev.clone(),scene(pose),pose[:,2].clone()
             self.on = torch.ones(len(x),dtype=torch.bool,device=x.device)
+            if e is not None:
+                self.context = e.ref_context.expand(len(x),-1).clone()
+                self.C = e.retarget_offset(pose)
+                self.off = torch.zeros_like(self.C)
+                self.home = prev[:,14:21].clone()
+                self.lifted = torch.zeros(len(x),device=x.device)
         self.on &= pose[:,2]-self.z0<self.lift
-        mu,value = self.net(torch.cat((x,prev-self.initial,self.context,self.on.float()[:,None]),1))
+        nominal = prev.clone()
+        if e is not None:
+            nominal[:,14:21] -= self.off
+        mu,value = self.net(torch.cat((x,nominal-self.initial,self.context,self.on.float()[:,None]),1))
+        if e is not None:
+            mu = mu.clone()
+            target = prev[:,14:21]-self.off+.1*mu[:,14:21].clamp(-1,1)
+            w = smooth((target-self.home).norm(dim=1)/.6)
+            self.lifted = torch.maximum(self.lifted,pose[:,2]-self.z0)
+            off = (w*(1-smooth((self.lifted-.01)/.105)))[:,None]*self.C
+            mu[:,14:21] += (off-self.off)*10
+            self.off = off
         return shape(mu,self.width),value
 
 
@@ -197,6 +221,34 @@ class Shaped(torch.nn.Module):
     def forward(self,x):
         mu,value = self.net(x)
         return shape(mu,self.width),value
+
+
+def rotvec(R):
+    """Rotation vectors of a batch of rotation matrices."""
+    v = torch.stack((R[:,2,1]-R[:,1,2],R[:,0,2]-R[:,2,0],R[:,1,0]-R[:,0,1]),1)/2
+    angle = torch.acos(((R[:,0,0]+R[:,1,1]+R[:,2,2]-1)/2).clamp(-1,1))
+    return v*torch.where(angle>1e-6,angle/torch.sin(angle).clamp_min(1e-9),1.)[:,None]
+
+
+def smooth(t):
+    t = t.clamp(0,1)
+    return t*t*(3-2*t)
+
+
+def retarget_constants(model,qpos,amo):
+    """Pseudo-inverse of the left wrist Jacobian (7 arm joints) at a demonstrator grip state."""
+    import mujoco as mj
+    d = mj.MjData(model)
+    d.qpos[:] = qpos
+    mj.mj_kinematics(model,d)
+    mj.mj_comPos(model,d)
+    body = model.body('left_wrist_yaw_link').id
+    jp,jr = np.empty((3,model.nv)),np.empty((3,model.nv))
+    mj.mj_jacBody(model,d,jp,jr,body)
+    dofs = model.jnt_dofadr[model.actuator_trnid[np.asarray(amo)[14:21],0]]
+    J = np.r_[jp,jr][:,dofs]
+    pinv = J.T@np.linalg.solve(J@J.T+1e-6*np.eye(6),np.eye(6))
+    return dict(pinv=pinv,wrist=d.xpos[body].copy(),anchor=model.qpos0[-14:-7].copy())
 
 
 def quat_mul(a,b):
@@ -241,6 +293,26 @@ class Cycle2(Cycle):
         self.f_context = torch.zeros(n,4,device=self.dev)
         self.f_z0 = torch.zeros(n,device=self.dev)
         self.f_on = torch.zeros(n,dtype=torch.bool,device=self.dev)
+        self.r_C = torch.zeros(n,7,device=self.dev)
+        self.r_off = torch.zeros(n,7,device=self.dev)
+        self.r_home = torch.zeros(n,7,device=self.dev)
+        self.r_lift = torch.zeros(n,device=self.dev)
+        self.r = None
+
+    def set_retarget(self,constants):
+        c = constants
+        self.r = dict(pinv=torch.as_tensor(c['pinv'],device=self.dev,dtype=torch.float32),
+                      wrist=torch.as_tensor(c['wrist'],device=self.dev,dtype=torch.float32),
+                      anchor=torch.as_tensor(c['anchor'],device=self.dev,dtype=torch.float32))
+
+    def retarget_offset(self,pose):
+        """Per-world joint offset C for basket poses (n,7) relative to the nominal anchor."""
+        a = self.r['anchor']
+        R = matrix(pose[:,3:7].double()).float()@matrix(a[None,3:7].double()).float().transpose(1,2)
+        w = rotvec(R)
+        lever = self.r['wrist']-a[:3]
+        dx = pose[:,:3]-a[:3]+torch.einsum('nij,j->ni',R,lever)-lever
+        return torch.cat((dx,w),1)@self.r['pinv'].T
 
     def field_reset(self,park_mask):
         from experiments.probes.cycle_field import scene
@@ -249,13 +321,39 @@ class Cycle2(Cycle):
         self.f_context.copy_(torch.where(pm,scene(self.w.qpos[:,-14:-7]),self.ref_context))
         self.f_z0.copy_(torch.where(park_mask,self.w.qpos[:,-12],self.ref_z))
         self.f_on.copy_((self.status[:,0]==0)&(self.w.qpos[:,-12]-self.f_z0<self.cfg.field_lift))
+        if self.r is not None:
+            # The field acts in the nominal frame (its own training context).
+            self.f_context.copy_(self.ref_context.expand(self.n,-1))
+            self.r_C.copy_(torch.where(pm,self.retarget_offset(self.w.qpos[:,-14:-7]),0.))
+            self.r_off.zero_()
+            self.r_home.copy_(self.prev[:,self.amo[14:21]])
+            self.r_lift.zero_()
+
+    def nominal_goal(self):
+        g = self.prev[:,self.amo].clone()
+        if self.r is not None:
+            g[:,14:21] -= self.r_off
+        return g
+
+    def retarget_action(self,a):
+        """Nominal-frame command -> real command, updating the episode's joint offset."""
+        a = a.clone()
+        arm = self.amo[14:21]
+        nominal = self.prev[:,arm]-self.r_off+.1*a[:,14:21].clamp(-1,1)
+        w = smooth((nominal-self.r_home).norm(dim=1)/.6)
+        self.r_lift = torch.maximum(self.r_lift,self.w.qpos[:,-12]-self.f_z0)
+        w = w*(1-smooth((self.r_lift-.01)/.105))
+        off = w[:,None]*self.r_C
+        a[:,14:21] += (off-self.r_off)*10
+        self.r_off = off
+        return a
 
     def observe(self):
         x = super().observe()
         if getattr(self,'f_on',None) is None:
             return x
         self.f_on &= self.w.qpos[:,-12]-self.f_z0<self.cfg.field_lift
-        return torch.cat((x,self.prev[:,self.amo]-self.f_initial,self.f_context,self.f_on.float()[:,None]),1)
+        return torch.cat((x,self.nominal_goal()-self.f_initial,self.f_context,self.f_on.float()[:,None]),1)
 
     def set_grasp(self,bank):
         """Mount and thumb poses at the demonstrator's first grip rows, in the basket frame."""
@@ -427,6 +525,8 @@ class Cycle2(Cycle):
     def step2(self,a):
         was = self.bad.clone()
         before = self.contact_ms.clone()
+        if getattr(self,'r',None) is not None:
+            a = self.retarget_action(a)
         obs,r,done = self.step(shape(a,self.cfg.hand_deadband))
         self.bad |= self.broken
         done = self.bad.clone()
@@ -750,6 +850,11 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
             d0 = loaded[0][1]
             env.set_field_reference(torch.as_tensor(d0['motor_goal'][0],device=env.dev)[env.amo],
                                     torch.as_tensor(d0['qpos'][0,-14:-7]))
+            if cfg.retarget:
+                dm,_ = BareStation.draw(domain).build()
+                drives.apply(dm)
+                g = int(np.flatnonzero(d0['loads'][:,:3].min(1)>.5)[0])
+                env.set_retarget(retarget_constants(dm,d0['qpos'][g],env.amo.cpu().numpy()))
             net = FieldResidual(field,cfg.hand_deadband,cfg.hand_label_tol).cuda()
         else:
             net = Policy().cuda()
@@ -911,7 +1016,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
                       elapsed_s=time.monotonic()-start)
         if qualify and deadline-time.monotonic()>30:
             from coforobo.expert.cycle_audit import audit
-            policy = (FieldAudit(net,env.amo.cpu(),cfg.field_lift,cfg.hand_deadband) if cfg.field
+            policy = (FieldAudit(net,env.amo.cpu(),cfg.field_lift,cfg.hand_deadband,env) if cfg.field
                       else Shaped(net,cfg.hand_deadband))
             judge = audit(policy,17980086,deadline)
             report.update(audit=judge,certified=judge['physical'],elapsed_s=time.monotonic()-start)
