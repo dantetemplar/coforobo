@@ -90,6 +90,9 @@ class Cycle2(Cycle):
     """Mixed parking/bank resets, tool layout randomization and milestone bonuses."""
 
     def __init__(self,n,seed,cfg: Config):
+        # Allocated before the parent captures the CUDA graph of _tick.
+        self.broken = torch.zeros(n,dtype=torch.bool,device='cuda:0')
+        self.capacity = torch.zeros((),dtype=torch.bool,device='cuda:0')
         super().__init__(n,seed)
         self.cfg = cfg
         m = self.m
@@ -99,6 +102,22 @@ class Cycle2(Cycle):
         self.latched = torch.zeros(n,len(EVENTS),dtype=torch.bool,device=self.dev)
         self.bonus = self.w.qpos.new_tensor([BONUS[k] for k in EVENTS])
         self.cap_geom = m.geom('cap').id
+
+    def _tick(self):
+        super()._tick()
+        w = self.w
+        d = w.sim.wp_data
+        # A world whose constraint rows overflow or whose state is nonfinite is a
+        # physical failure of that world (terminated, never a training sample).
+        self.broken.logical_or_(~torch.isfinite(w.qpos).all(1)|~torch.isfinite(w.qvel).all(1)|(w.nefc>d.njmax))
+        # The shared contact buffer and solver overflow cannot be attributed: fatal.
+        self.capacity.logical_or_((w.nacon[0]>d.naconmax)|w.overflow.any())
+
+    def check(self):
+        if self.bed.invalid.any().item():
+            raise FloatingPointError('Training material mass or range invariant failed')
+        if self.capacity.item():
+            raise RuntimeError('Shared Warp contact capacity or solver overflow')
 
     def parking_state(self):
         """The demonstrator's tick-0 state: parked robot, tools at rest, empty basket."""
@@ -132,6 +151,8 @@ class Cycle2(Cycle):
         self.contacts.loads[:,20].zero_()
         self.bad.zero_()
         self.invalid.zero_()
+        self.broken.zero_()
+        self.capacity.zero_()
         self.peak.zero_()
         self.bed.reset(s)
         self.pressed.copy_(self.bed.bound & (self.contacts.loads[:,13:20].sum(1)>50))
@@ -200,6 +221,9 @@ class Cycle2(Cycle):
     def step2(self,a):
         was = self.bad.clone()
         obs,r,done = self.step(a)
+        self.bad |= self.broken
+        done = self.bad.clone()
+        obs = torch.where(self.broken[:,None],0.,obs)
         now = self.events()&~was[:,None]&~self.bad[:,None]
         new = now&~self.latched
         self.latched |= now
@@ -306,7 +330,7 @@ def rollout(env: Cycle2,starts: Starts,net,counts,steps,level,cfg,explore=True,r
     progress = env.potential-phi0
     success = alive&((progress>=.5)|gained.any(1))
     info = dict(steps=i+1,alive=alive,success=success,gained=gained,strata=strata,
-                return_mean=total.mean().item(),reached=env.latched.clone())
+                return_mean=total.mean().item(),reached=env.latched.clone(),broken=int(env.broken.sum()))
     if not explore:
         return None,info
     obs,act,old,value,reward,terminal,valid = (torch.stack(p) for p in zip(*rows,strict=True))
@@ -387,7 +411,7 @@ def evaluate(env,starts,net,cfg):
         torch.cuda.set_rng_state(state)
         torch.set_rng_state(cpu)
     reached = info['reached'].float().mean(0).tolist()
-    return dict(worlds=env.n,decisions=info['steps'],alive=float(info['alive'].float().mean()),
+    return dict(worlds=env.n,decisions=info['steps'],alive=float(info['alive'].float().mean()),broken=info['broken'],
                 rates=dict(zip(EVENTS,reached,strict=True)),return_mean=info['return_mean'])
 
 
@@ -494,6 +518,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
         update = 0
         transitions = 0
         marks = sorted(cfg.eval_at)
+        discarded = 0
         while True:
             now = time.monotonic()
             if marks and now-start>=marks[0]:
@@ -516,7 +541,18 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
             else:
                 counts = curriculum.allocate(env.n,gen)
                 steps = cfg.horizon
-            batch,info = rollout(env,starts,net,counts,steps,level,cfg)
+            try:
+                batch,info = rollout(env,starts,net,counts,steps,level,cfg)
+            except RuntimeError as exc:
+                # Truncated contacts invalidate the whole batch: discard it, never train on it.
+                if 'Shared Warp contact capacity' not in str(exc):
+                    raise
+                discarded += 1
+                log(dict(update=update,discarded=discarded,reason=str(exc),trial=trial))
+                if discarded>20:
+                    raise
+                update -= 1
+                continue
             actor_on = not (cfg.bc and update<=cfg.critic_warmup)
             k = update-(cfg.critic_warmup if cfg.bc else 0)
             bc_coef = cfg.bc_weight*max(0.,1-k/cfg.bc_anneal) if cfg.bc else 0.
@@ -544,7 +580,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
             gained = info['gained'].float().sum(0).tolist()
             log(dict(update=update,trial=trial,iteration_s=round(elapsed,2),steps=info['steps'],level=round(level,3),
                      lr=lr,sigma=float(net.log_std.exp().mean()),bc_coef=bc_coef,actor=actor_on,
-                     return_mean=info['return_mean'],transitions=info['transitions'],**stats,
+                     return_mean=info['return_mean'],transitions=info['transitions'],broken=info['broken'],**stats,
                      events=dict(zip(EVENTS,gained,strict=True)),by_start=by,
                      weights=dict(zip(STRATA,np.round(curriculum.weights(),3).tolist(),strict=True))))
             if update%5==0:
@@ -554,6 +590,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
         after = evaluate(env,starts,net,cfg)
         log(dict(evaluation='final',update=update,**after))
         report = dict(task=TASK,label=label,run=folder.name,checkpoint=last,updates=update,transitions=transitions,
+                      discarded_batches=discarded,
                       initial=before,final=after,bc_mse=mse,bc_seeds=seeds,certified=False,
                       elapsed_s=time.monotonic()-start)
         if qualify and deadline-time.monotonic()>30:
