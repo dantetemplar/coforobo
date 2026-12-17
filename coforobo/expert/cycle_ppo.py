@@ -48,6 +48,8 @@ EVENTS = ('reach','touch','grip','picked','seated','filled','returned','bound','
 # One-time milestone bonuses, in potential units (the full-cycle potential spans ~0..50).
 BONUS = dict(reach=1.,touch=1.,grip=3.,picked=6.,seated=4.,filled=4.,returned=4.,bound=4.,tamped=4.,released=4.)
 EVAL_SEED = 600613
+# First failure cause per world (diagnostic only; termination rules are unchanged from v1).
+CAUSES = ('alive','contact','grip_lost','fall','button','tool','material','other','solver')
 
 
 @dataclass
@@ -77,6 +79,9 @@ class Config:
     eval_xy: float = .02
     eval_yaw: float = math.radians(8.)
     eval_at: tuple = ()             # extra paired evaluations at these elapsed seconds
+    frontier: int = 0               # 0: all bank strata from the start; k>0: unlock skills in cycle order,
+                                    # starting with the first k, one more when the newest reaches promote
+    promote: float = .5
 
 
 def quat_mul(a,b):
@@ -92,6 +97,7 @@ class Cycle2(Cycle):
     def __init__(self,n,seed,cfg: Config):
         # Allocated before the parent captures the CUDA graph of _tick.
         self.broken = torch.zeros(n,dtype=torch.bool,device='cuda:0')
+        self.cause = torch.zeros(n,dtype=torch.long,device='cuda:0')
         self.capacity = torch.zeros((),dtype=torch.bool,device='cuda:0')
         super().__init__(n,seed)
         self.cfg = cfg
@@ -114,6 +120,13 @@ class Cycle2(Cycle):
                                 |(w.overflow!=0))
         # Only the shared contact count cannot be attributed to one world.
         self.capacity.logical_or_(w.nacon[0]>d.naconmax)
+        loads = self.contacts.loads
+        flags = torch.stack((loads[:,20]>0,(self.status[:,0]>0)&(loads[:,:3].amin(1)<=.5),w.qpos[:,2]<.88,
+                             (loads[:,5]>.2)|(w.qpos[:,self.station.travel]>.008),
+                             (loads[:,7]>0)|(loads[:,9:12].sum(1)>.5)|(self.peak>=115.),self.bed.bad),1)
+        code = torch.where(flags.any(1),flags.float().argmax(1)+1,7)
+        code = torch.where(self.broken,8,code)
+        self.cause.copy_(torch.where((self.cause==0)&(self.bad|self.broken),code,self.cause))
 
     def check(self):
         if self.bed.invalid.any().item():
@@ -154,6 +167,7 @@ class Cycle2(Cycle):
         self.bad.zero_()
         self.invalid.zero_()
         self.broken.zero_()
+        self.cause.zero_()
         self.capacity.zero_()
         self.peak.zero_()
         self.bed.reset(s)
@@ -236,18 +250,30 @@ class Cycle2(Cycle):
 
 
 class Curriculum:
-    """Per-stratum success EMA -> sampling weights. Logged every update."""
+    """Per-stratum success EMA -> sampling weights, optional frontier unlocking. Logged every update."""
 
-    def __init__(self,names,available):
+    def __init__(self,names,available,frontier=0,promote=.5):
         self.names = list(names)
         self.available = np.asarray(available,dtype=bool)
         self.success = np.full(len(names),.5)
         self.seen = np.zeros(len(names),dtype=np.int64)
+        self.promote = promote
+        # Index 0 is the synthetic parking start; 1.. are the bank skills in cycle order.
+        self.open = len(names) if not frontier else min(len(names),1+frontier)
+        self.measured = np.zeros(len(names),dtype=bool)
 
     def weights(self):
         s = self.success
         w = (.2+(1-s)+2*s*(1-s))*self.available
+        w[self.open:] = 0
         return w/w.sum()
+
+    def advance(self):
+        newest = self.open-1
+        if self.open<len(self.names) and self.measured[newest] and self.success[newest]>=self.promote:
+            self.open += 1
+            return self.names[self.open-1]
+        return None
 
     def allocate(self,n,gen):
         counts = np.floor(self.weights()*n).astype(int)
@@ -264,7 +290,11 @@ class Curriculum:
                 rate = float(success[mask].mean())
                 k = int(mask.sum())
                 alpha = min(.5,k/400)
-                self.success[i] = (1-alpha)*self.success[i]+alpha*rate
+                if not self.measured[i]:
+                    self.success[i] = rate
+                    self.measured[i] = True
+                else:
+                    self.success[i] = (1-alpha)*self.success[i]+alpha*rate
                 self.seen[i] += k
 
 
@@ -332,7 +362,8 @@ def rollout(env: Cycle2,starts: Starts,net,counts,steps,level,cfg,explore=True,r
     progress = env.potential-phi0
     success = alive&((progress>=.5)|gained.any(1))
     info = dict(steps=i+1,alive=alive,success=success,gained=gained,strata=strata,
-                return_mean=total.mean().item(),reached=env.latched.clone(),broken=int(env.broken.sum()))
+                return_mean=total.mean().item(),reached=env.latched.clone(),broken=int(env.broken.sum()),
+                causes=dict(zip(CAUSES,torch.bincount(env.cause,minlength=len(CAUSES)).tolist(),strict=True)))
     if not explore:
         return None,info
     obs,act,old,value,reward,terminal,valid = (torch.stack(p) for p in zip(*rows,strict=True))
@@ -414,6 +445,7 @@ def evaluate(env,starts,net,cfg):
         torch.set_rng_state(cpu)
     reached = info['reached'].float().mean(0).tolist()
     return dict(worlds=env.n,decisions=info['steps'],alive=float(info['alive'].float().mean()),broken=info['broken'],
+                causes=info['causes'],
                 rates=dict(zip(EVENTS,reached,strict=True)),return_mean=info['return_mean'])
 
 
@@ -505,7 +537,7 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
                 print(json.dumps(row,allow_nan=False),file=f)
             print('METRIC',json.dumps(row),flush=True)
 
-        curriculum = Curriculum(STRATA,starts.available)
+        curriculum = Curriculum(STRATA,starts.available,cfg.frontier,cfg.promote)
         log(dict(task=TASK,label=label,run=folder.name,domain=domain,bc_seeds=seeds,worlds=worlds,bc_mse=mse,
                  bc_rows=0 if bank is None else len(bank.x),config=asdict(cfg),
                  strata=[n for n,a in zip(STRATA,starts.available,strict=True) if a]))
@@ -568,8 +600,10 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
                     lr = min(3e-4,lr*1.1)
             strata = info['strata'].cpu().numpy()
             success = info['success'].cpu().numpy()
+            unlocked = None
             if not trial:
                 curriculum.update(strata,success)
+                unlocked = curriculum.advance()
             transitions += info['transitions']
             elapsed = time.monotonic()-tick
             slowest = max(slowest,elapsed)
@@ -582,9 +616,11 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
             gained = info['gained'].float().sum(0).tolist()
             log(dict(update=update,trial=trial,iteration_s=round(elapsed,2),steps=info['steps'],level=round(level,3),
                      lr=lr,sigma=float(net.log_std.exp().mean()),bc_coef=bc_coef,actor=actor_on,
-                     return_mean=info['return_mean'],transitions=info['transitions'],broken=info['broken'],**stats,
+                     return_mean=info['return_mean'],transitions=info['transitions'],broken=info['broken'],
+                     causes=info['causes'],**stats,
                      events=dict(zip(EVENTS,gained,strict=True)),by_start=by,
-                     weights=dict(zip(STRATA,np.round(curriculum.weights(),3).tolist(),strict=True))))
+                     weights=dict(zip(STRATA,np.round(curriculum.weights(),3).tolist(),strict=True)),
+                     open=curriculum.open,unlocked=unlocked))
             if update%5==0:
                 last = save(update)
         if update%5:
