@@ -205,7 +205,7 @@ def starts(ids: list[int]):
 @app.function(image=image,gpu='L4',cpu=2,memory=16384,volumes={'/warp-cache':kernels,'/runs':volume},
               retries=0,max_containers=2,scaledown_window=10,timeout=7200)
 def cycle2(mode: str='bc',budget_s: int=3600,label: str='',overrides: str='{}'):
-    """Teacher v5 v2 (coforobo.expert.cycle_ppo). Banks are read from /runs/banks/starts.
+    """Teacher v5 v2 (coforobo.expert.cycle_ppo). Banks are read from /runs/banks/aligned.
 
     mode: 'bc' (BC warm start + annealed imitation) or 'scratch' (no BC, same curriculum).
     The soft budget includes setup, both evaluations and the held-out audit.
@@ -215,10 +215,13 @@ def cycle2(mode: str='bc',budget_s: int=3600,label: str='',overrides: str='{}'):
     start = time.monotonic()
     if mode not in ('bc','scratch') or not 300<=budget_s<=6000:
         raise ValueError('Invalid cycle2 job')
+    # FIXES (and the bank provenance check) depend on this flag at import time.
+    os.environ['COFOROBO_CCD_PACKED'] = '1'
     setup()
     from coforobo.expert.cycle_ppo import Config, train
     volume.reload()
-    paths = sorted((root/'banks'/'starts').glob('*.npz'))
+    # Motor-aligned banks (cycle_labels): BC targets after wrist correction.
+    paths = sorted((root/'banks'/'aligned').glob('*.npz'))
     # Domain scene first (the bank whose states seed RL), the rest supply BC rows.
     paths.sort(key=lambda p: (p.stem!='17980019',p.stem))
     banks = [p.read_bytes() for p in paths]

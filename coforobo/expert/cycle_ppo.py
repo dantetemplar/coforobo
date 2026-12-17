@@ -76,6 +76,7 @@ class Config:
     eval_steps: int = 330           # 11 s from parking (the demonstrator lifts at ~7-11 s)
     eval_xy: float = .02
     eval_yaw: float = math.radians(8.)
+    eval_at: tuple = ()             # extra paired evaluations at these elapsed seconds
 
 
 def quat_mul(a,b):
@@ -492,8 +493,15 @@ def train(banks,root: Path,commit,cfg: Config,*,worlds=2048,seconds=3600,seed=42
         slowest = 0.
         update = 0
         transitions = 0
+        marks = sorted(cfg.eval_at)
         while True:
             now = time.monotonic()
+            if marks and now-start>=marks[0]:
+                marks.pop(0)
+                mid = evaluate(env,starts,net,cfg)
+                log(dict(evaluation='mark',update=update,**mid))
+                save(update)
+                continue
             if now+1.3*slowest+reserve>=deadline:
                 break
             update += 1
