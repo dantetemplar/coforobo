@@ -60,8 +60,8 @@ class Config:
     critic_warmup: int = 3          # updates with a frozen actor (BC mode only)
     lr_actor: float = 5e-5
     lr_critic: float = 3e-4
-    lr_std: float = 1e-3
-    log_std0: float = -2.3          # sigma 0.1 command units = 0.01 rad per decision
+    lr_std: float = 3e-4
+    log_std0: float = -3.5          # sigma 0.03 command units = 0.003 rad per decision (random walk)
     target_kl: float = .015
     gamma: float = .995
     lam: float = .95
@@ -109,9 +109,11 @@ class Cycle2(Cycle):
         d = w.sim.wp_data
         # A world whose constraint rows overflow or whose state is nonfinite is a
         # physical failure of that world (terminated, never a training sample).
-        self.broken.logical_or_(~torch.isfinite(w.qpos).all(1)|~torch.isfinite(w.qvel).all(1)|(w.nefc>d.njmax))
-        # The shared contact buffer and solver overflow cannot be attributed: fatal.
-        self.capacity.logical_or_((w.nacon[0]>d.naconmax)|w.overflow.any())
+        # mujoco-warp 4.1 keeps an overflow bitmask per world (narrowphase, CCD, EPA, bad qacc, ...).
+        self.broken.logical_or_(~torch.isfinite(w.qpos).all(1)|~torch.isfinite(w.qvel).all(1)|(w.nefc>d.njmax)
+                                |(w.overflow!=0))
+        # Only the shared contact count cannot be attributed to one world.
+        self.capacity.logical_or_(w.nacon[0]>d.naconmax)
 
     def check(self):
         if self.bed.invalid.any().item():
@@ -364,7 +366,7 @@ def learn(batch,net,opt,bank,bc_coef,cfg,actor_on):
             torch.nn.utils.clip_grad_norm_(net.parameters(),1.,error_if_nonfinite=True)
             opt.step()
             with torch.no_grad():
-                net.log_std.clamp_(-3.5,-.7)
+                net.log_std.clamp_(-4.6,-1.6)
         epochs += 1
         kl = torch.stack(kls[-max(1,len(kls)//epochs):]).mean().item()
         if not np.isfinite(kl):
