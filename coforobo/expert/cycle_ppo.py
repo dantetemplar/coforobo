@@ -170,6 +170,7 @@ class Config:
     # g = 1 (pure P on the next goal) oscillates without damping under a one-decision action delay
     # (x' = x + r - x_prev: |z| = 1); g < 1 adds the reference feedforward and damps it.
     tracker_fb: float = 1.
+    tracker_right: bool = False         # right wrist retarget to the tamper's layout (knob, put back)
     # Servo target: 'demo' = the demonstrator's basket trajectory (CPU MuJoCo); 'nominal' = the basket
     # trajectory of this tracker's own clean nominal-layout rollout in the batched Warp env.
     tracker_servo_ref: str = 'demo'
@@ -271,6 +272,8 @@ class TrackerAudit(torch.nn.Module):
         if self.k is None:
             self.k = torch.zeros(len(x),dtype=torch.long,device=x.device)
             self.layout = layout(x[:,201:208],self.anchor,self.retarget)
+            if 'anchor_r' in self.ref:
+                self.layout += layout(x[:,208:215],self.ref['anchor_r'],self.retarget)
             self.servo = torch.zeros(len(x),7,device=x.device)
             self.scale = torch.ones(36,device=x.device)
             self.scale[14:] = self.cfg.residual_body_scale
@@ -296,6 +299,9 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0):
     dofs = model.jnt_dofadr[model.actuator_trnid[amo[14:21],0]]
     jp,jr = np.empty((3,model.nv)),np.empty((3,model.nv))
     pinv,wrist = np.empty((rows,7,6)),np.empty((rows,3))
+    body_r = model.body('right_wrist_yaw_link').id
+    dofs_r = model.jnt_dofadr[model.actuator_trnid[amo[21:28],0]]
+    pinv_r,wrist_r = np.empty((rows,7,6)),np.empty((rows,3))
     for k in range(rows):
         d.qpos[:] = qpos[k]
         mj.mj_kinematics(model,d)
@@ -304,6 +310,10 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0):
         J = np.r_[jp,jr][:,dofs]
         pinv[k] = J.T@np.linalg.solve(J@J.T+1e-6*np.eye(6),np.eye(6))
         wrist[k] = d.xpos[body]
+        mj.mj_jacBody(model,d,jp,jr,body_r)
+        J = np.r_[jp,jr][:,dofs_r]
+        pinv_r[k] = J.T@np.linalg.solve(J@J.T+1e-6*np.eye(6),np.eye(6))
+        wrist_r[k] = d.xpos[body_r]
     lifted = np.maximum.accumulate(qpos[:,-12]-qpos[0,-12])
     reach = np.linalg.norm(goal[:,14:21]-goal[:1,14:21],axis=1)
     def s(t):
@@ -317,8 +327,25 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0):
         k0 = int(np.argmax(lifted>=.105))+15
         k1 = int(np.argmax(support>.25))-60
         weight = rise*(1-s((np.arange(rows)-k0)/max(1,k1-k0)))
+    # Right arm: the tamper's layout. Faded in on the approach to its knob, out while it works on the
+    # basket (fixed station place), in again to put it back on its own (randomized) spot.
+    loads = np.asarray(data['loads'][:rows])
+    knob = np.flatnonzero(loads[:,9:13].sum(1)>.5)
+    weight_r = np.zeros(rows)
+    if len(knob):
+        tz = qpos[:,-5]-qpos[0,-5]
+        ty = np.abs(qpos[:,-6]-qpos[0,-6])
+        k_on,k_off = int(knob[0]),int(knob[-1])
+        k_lift = k_on+int(np.argmax(tz[k_on:]>.05))
+        k_away = k_lift+int(np.argmax(ty[k_lift:]>.1))
+        k_back = k_away+int(np.argmax(ty[k_away:]<.1))
+        r = np.arange(rows)
+        weight_r = (s((r-(k_on-170))/170)*(1-s((r-k_lift)/max(1,k_away-k_lift)))
+                    +s((r-(k_back-30))/30)*(1-s((r-(k_off+30))/30)))
+        weight_r = np.clip(weight_r,0,1)
     return dict(goal=goal,pinv=pinv,wrist=wrist,weight=weight,anchor=qpos[0,-14:-7].copy(),
-                obj=qpos[:,-14:-7].copy(),tick=np.asarray(data['tick'][:rows]))
+                obj=qpos[:,-14:-7].copy(),tick=np.asarray(data['tick'][:rows]),
+                pinv_r=pinv_r,wrist_r=wrist_r,weight_r=weight_r,anchor_r=qpos[0,-7:].copy())
 
 
 def layout(pose,anchor,retarget):
@@ -377,6 +404,12 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None):
     twist = torch.cat((shift+torch.einsum('nij,nj->ni',R,lever)-lever,rotvec(R)),1)
     w = ref['weight'][k][:,None]
     target[:,14:21] += w*torch.einsum('nij,nj->ni',ref['pinv'][k],twist)
+    if len(lay)>2 and 'anchor_r' in ref:
+        shift_r,R_r = lay[2],lay[3]
+        a_r = ref['anchor_r']
+        lever = ref['wrist_r'][k]-a_r[:3]
+        twist = torch.cat((shift_r+torch.einsum('nij,nj->ni',R_r,lever)-lever,rotvec(R_r)),1)
+        target[:,21:28] += ref['weight_r'][k][:,None]*torch.einsum('nij,nj->ni',ref['pinv_r'][k],twist)
     if servo is not None and cfg.tracker_servo_from>0:
         # Compare with the reference basket of the same row: the next row's would be a constant lead
         # during motion, integrated as an error (servo wind-up).
@@ -507,6 +540,8 @@ class Cycle2(Cycle):
     def set_tracker(self,ref,retarget=True):
         f = {k:torch.as_tensor(v,device=self.dev,dtype=torch.float32) for k,v in ref.items() if k!='tick'}
         self.t_anchor = f.pop('anchor')
+        if not self.cfg.tracker_right:
+            f.pop('anchor_r',None)
         self.t_ref = f
         self.t_tick = torch.as_tensor(ref['tick'],device=self.dev,dtype=torch.float64)
         self.t_retarget = retarget
@@ -545,7 +580,11 @@ class Cycle2(Cycle):
         self.t_servo.zero_()
         shift,R = layout(self.w.qpos[:,-14:-7],self.t_anchor,self.t_retarget)
         pm = park_mask[:,None]
-        self.t_layout = (torch.where(pm,shift,0.),torch.where(pm[:,:,None],R,torch.eye(3,device=self.dev)))
+        eye = torch.eye(3,device=self.dev)
+        self.t_layout = (torch.where(pm,shift,0.),torch.where(pm[:,:,None],R,eye))
+        if 'anchor_r' in self.t_ref:
+            shift_r,R_r = layout(self.w.qpos[:,-7:],self.t_ref['anchor_r'],self.t_retarget)
+            self.t_layout += (torch.where(pm,shift_r,0.),torch.where(pm[:,:,None],R_r,eye))
 
     def tracker_action(self):
         return tracker_base(self.t_ref,self.t_k,self.prev[:,self.amo[:28]],self.t_layout,self.t_anchor,self.cfg,
