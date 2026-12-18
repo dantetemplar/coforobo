@@ -1,6 +1,6 @@
 # Kaggle runner (2×T4) for cycle_ppo probes and training
 
-Used when Modal credits ran out. Private datasets (owner's account):
+Used when Modal credits ran out. Private datasets of the account in KAGGLE_OWNER:
 `coforobo-static` (h2 assets, out/ scenes, mujoco_warp EPA/packed-CCD overlay, aligned banks, tracker nominal),
 `coforobo-code` (tar of `coforobo/` + `experiments/`), `coforobo-warpcache` (sm75 Warp kernels).
 
