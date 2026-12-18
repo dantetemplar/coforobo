@@ -129,6 +129,12 @@ class Cycle:
         self.invalid = torch.zeros((),device=self.dev,dtype=torch.bool)
         self.status = w.qpos.new_zeros(n,6)
         self.bad = torch.zeros(n,dtype=torch.bool,device=self.dev)
+        # Shadow of the per-millisecond rules. With audit_every > 1 the sampled rules (grip, seating,
+        # pressing without a seated basket, dose alignment) end a world only every audit_every ms,
+        # like the 50 Hz Warp audit; strict_bad still records the first per-millisecond violation.
+        self.strict_bad = self.bad.clone()
+        self.audit_every = torch.ones((),dtype=torch.long,device=self.dev)
+        self.tick_n = torch.zeros((),dtype=torch.long,device=self.dev)
         # Any non-whitelisted contact ends the episode (v1 rule). A subclass may clear
         # this before graph capture's replays to apply its own contact budget.
         self.fatal = torch.ones((),dtype=torch.bool,device=self.dev)
@@ -203,9 +209,13 @@ class Cycle:
         self.pressed.logical_or_((force>50)&(loads[:,12]>.5*force)&(loads[:,6]>.5)&grip)
         self.released.logical_or_(self.pressed&(force<.5)&(w.qpos[:,-5]-self.ref[:,9]>.06))
         lost = picked & (~grip | (loads[:,7]>0) | torch.where(returned,pos[:,2]<self.level_z-.003,(mat>=.1)|(height<.095)))
-        self.bad.logical_or_(lost | ((loads[:,20]>0)&self.fatal) | (pad>6.) | (travel>.008) | ((pad>.2)&~seated)
-                             | ((dose>0)&(~level|((dose<3500)&~seated))) | (w.qpos[:,2]<.88)
-                             | ((loads[:,9:12].sum(1)>.5)&~returned) | (self.peak>=115.) | self.bed.bad)
+        sampled = (lost | ((pad>.2)&~seated) | ((dose>0)&(~level|((dose<3500)&~seated)))
+                   | ((loads[:,9:12].sum(1)>.5)&~returned))
+        hard = (((loads[:,20]>0)&self.fatal) | (pad>6.) | (travel>.008) | (w.qpos[:,2]<.88)
+                | (self.peak>=115.) | self.bed.bad)
+        self.strict_bad.logical_or_(sampled|hard)
+        self.tick_n.add_(1)
+        self.bad.logical_or_(hard | (sampled & (self.tick_n%self.audit_every==0)))
 
     def reset(self,s,randomize,parking):
         w = self.w
@@ -215,6 +225,7 @@ class Cycle:
             out.copy_(s[k])
         self.contacts.loads[:,20].zero_()
         self.bad.zero_()
+        self.strict_bad.zero_()
         self.invalid.zero_()
         self.peak.zero_()
         self.bed.reset(s)
@@ -314,6 +325,7 @@ class Cycle:
             if self.ms%10==0:
                 self.bed.advance(self.pose,self.chute,self.status[:,2],~self.bad)
                 self.bad.logical_or_(self.bed.bad|(self.bed.lost>.02))
+                self.strict_bad.logical_or_(self.bed.bad|(self.bed.lost>.02))
         self.count += 1
         self.touch.copy_(self.skin.tensor().flatten(1))
         now = self.progress()

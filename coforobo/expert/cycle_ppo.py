@@ -91,6 +91,10 @@ class Config:
     # ends the episode once the episode's contact time exceeds the budget. The budget is
     # contact_budget ms until relax_until of the run time, then shrinks linearly to 0 at strict_at.
     contact_budget: float = 0.      # 0 = v1 rule (any contact is fatal)
+    # Probe only. audit_every > 1 ends worlds by the Warp audit's rules (coforobo/audit/barista.py):
+    # grip, seating and pressing are sampled every audit_every ms (20 = 50 Hz) and non-whitelisted
+    # contacts are not fatal. The per-millisecond rules are still reported as strict_alive.
+    audit_every: int = 1
     contact_cost: float = 1.
     relax_until: float = .4
     strict_at: float = .85
@@ -864,6 +868,7 @@ class Cycle2(Cycle):
         loads = self.contacts.loads
         self.contact_ms.add_(((loads[:,20]>0)&~self.bad).float())
         over = self.contact_ms>self.budget
+        self.strict_bad.logical_or_(self.contact_ms>0)
         self.bad.logical_or_(over)
         flags = torch.stack((over,(self.status[:,0]>0)&(loads[:,:3].amin(1)<=.5),w.qpos[:,2]<.88,
                              (loads[:,5]>.2)|(w.qpos[:,self.station.travel]>.008),
@@ -909,6 +914,7 @@ class Cycle2(Cycle):
             out.copy_(s[k])
         self.contacts.loads[:,20].zero_()
         self.bad.zero_()
+        self.strict_bad.zero_()
         self.invalid.zero_()
         self.broken.zero_()
         self.cause.zero_()
@@ -1005,6 +1011,7 @@ class Cycle2(Cycle):
             self.t_k += 1
         obs,r,done = self.step(shape(a,self.cfg.hand_deadband))
         self.bad |= self.broken
+        self.strict_bad |= self.broken
         done = self.bad.clone()
         obs = torch.where(self.broken[:,None],0.,obs)
         now = self.events()&~was[:,None]&~self.bad[:,None]
@@ -1718,6 +1725,8 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
         if cfg.probe_scene==17980086:
             raise ValueError('Reserved evaluation scene')
         env = Cycle2(worlds,cfg.probe_scene or loaded[0][0],cfg)
+        if cfg.audit_every>1:
+            env.audit_every.fill_(cfg.audit_every)
         from coforobo_h2 import drives
 
         from coforobo.env.bare import BareStation
@@ -1798,6 +1807,9 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             lay_yaw = torch.rad2deg(torch.atan2(lay_R[:,1,0],lay_R[:,0,0]))
             first = torch.full((env.n,len(EVENTS)),-1.,device=env.dev)
             died = torch.full((env.n,),-1.,device=env.dev)
+            sdied = died.clone()
+            if cfg.audit_every>1:
+                env.budget.fill_(1e9)
             alive_at = {}
             fields = ('pad','travel','grip_min','support','mat','mat7','l9_11','peak','base_z','chute','tilt_deg',
                       'height','foreign','bed_bad','bed_lost','picked','pressed','dose','stable','returned',
@@ -1821,6 +1833,7 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
                 if cfg.tracker_servo_until>0 and t==cfg.tracker_servo_until-1 and '_err' in env.t_ref:
                     serr = env.t_ref['_err'][0].clone()
                 first = torch.where((first<0)&env.latched,t/30.,first)
+                sdied = torch.where((sdied<0)&env.strict_bad,t/30.,sdied)
                 now = (died<0)&env.bad
                 died = torch.where(now,t/30.,died)
                 if (now&(env.cause==CAUSES.index('contact'))).any():
@@ -1915,6 +1928,9 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             if serr is not None:
                 terciles('servo_err_at_freeze',serr)
             out[mode] = dict(at_death=at_death,foreign=pairs_seen.most_common(10),servo_trace=servo_trace,stage_trace=stage_trace,by_layout=by_layout,by_factor=by_factor,alive=float(ok.float().mean()),alive_at=alive_at,
+                             strict_alive=float((~env.strict_bad).float().mean()),
+                             strict_died_quantiles=[round(float(q),2) for q in torch.quantile(sdied[sdied>=0],torch.tensor([.1,.5,.9],device=env.dev))] if (sdied>=0).any() else None,
+                             audit_every=cfg.audit_every,
                              rates=dict(zip(EVENTS,np.round(env.latched.float().mean(0).cpu().numpy(),4).tolist(),strict=True)),
                              median_s=when,died_quantiles=cause_time,
                              chute_dist_alive=[round(float(q),4) for q in torch.quantile(chute[ok],torch.tensor([.1,.5,.9],device=env.dev))] if ok.any() else None,
