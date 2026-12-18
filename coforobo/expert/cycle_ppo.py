@@ -99,6 +99,11 @@ class Config:
     # left wrist about the basket centre so the basket axis stays vertical (full basket, return, mat).
     tracker_level_from: int = 0
     tracker_stance_from: int = 0    # with tracker_stance: apply the torso attitude only from this row
+    # Insertion clearance: carry the basket this much higher (m) while it slides over the fork rails
+    # (ramp in from insert_from, out from insert_to to the landing), basket servo goal included.
+    tracker_insert_lift: float = 0.
+    tracker_insert_from: int = 270
+    tracker_insert_to: int = 336
     tracker_level_until: int = 1712
     tracker_level_gain: float = .3
     distill_label: str = ''
@@ -538,6 +543,13 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None,
     twist = torch.cat((shift+torch.einsum('nij,nj->ni',R,lever)-lever,rotvec(R)),1)
     w = ref['weight'][k][:,None]
     target[:,14:21] += w*torch.einsum('nij,nj->ni',ref['pinv'][k],twist)
+    ins = None
+    if cfg.tracker_insert_lift>0:
+        r = now.float()
+        ins = cfg.tracker_insert_lift*smooth((r-cfg.tracker_insert_from)/20)*(1-smooth((r-cfg.tracker_insert_to)/18))
+        up = torch.zeros(len(k),6,device=target.device)
+        up[:,2] = ins
+        target[:,14:21] += torch.einsum('nij,nj->ni',ref['pinv'][k],up)
     if cfg.tracker_seat and dz is not None and support is not None:
         # dz[:,0] wrist height offset, dz[:,1] latched landing (fork support seen in the seat window).
         on = ref['seat'][now]>0
@@ -592,6 +604,8 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None,
         goal_p = obj[:,:3]+w*(shift+torch.einsum('nij,nj->ni',R,obj[:,:3]-anchor[:3])-(obj[:,:3]-anchor[:3]))
         if cfg.tracker_station and station is not None:
             goal_p = goal_p+ref['ws'][now][:,None]*station
+        if ins is not None:
+            goal_p = goal_p+torch.stack((torch.zeros_like(ins),torch.zeros_like(ins),ins),1)
         goal_R = Rw@matrix(obj[:,3:7].double()).float()
         cur_R = matrix(pose[:,3:7].double()).float()
         e_rot = rotvec(goal_R@cur_R.transpose(1,2))
