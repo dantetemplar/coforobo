@@ -95,6 +95,7 @@ class Config:
     # grip, seating and pressing are sampled every audit_every ms (20 = 50 Hz) and non-whitelisted
     # contacts are not fatal. The per-millisecond rules are still reported as strict_alive.
     audit_every: int = 1
+    distill_label: str = ''
     contact_cost: float = 1.
     relax_until: float = .4
     strict_at: float = .85
@@ -1007,7 +1008,12 @@ class Cycle2(Cycle):
         if getattr(self,'r',None) is not None:
             a = self.retarget_action(a)
         if getattr(self,'t_ref',None) is not None:
-            a = a*self.t_scale+self.tracker_action()
+            base = self.tracker_action()
+            # Distillation: t_label is the tracker's command for this decision; with t_mix set, the
+            # executed command is t_mix*tracker+(1-t_mix)*a (a is then a full command, not a residual).
+            self.t_label = base
+            mix = getattr(self,'t_mix',None)
+            a = a*self.t_scale+base if mix is None else mix*base+(1-mix)*a
             self.t_k += 1
         obs,r,done = self.step(shape(a,self.cfg.hand_deadband))
         self.bad |= self.broken
@@ -1023,6 +1029,102 @@ class Cycle2(Cycle):
         r = torch.where(self.bad&~was,-cfg.fail_cost,
                         torch.where(was,0.,r-cfg.time_cost-touch+(new.float()@self.bonus)))
         return obs,r,done,new
+
+
+class DistillNet(torch.nn.Module):
+    """Privileged teacher network: observation (+ cycle phase features) -> full AMO-36 command."""
+
+    PHASE = 9
+
+    def __init__(self,inputs):
+        super().__init__()
+        self.register_buffer('mean',torch.zeros(inputs))
+        self.register_buffer('scale',torch.ones(inputs))
+        self.net = torch.nn.Sequential(torch.nn.Linear(inputs,768),torch.nn.SiLU(),torch.nn.Linear(768,768),torch.nn.SiLU(),
+                                       torch.nn.Linear(768,384),torch.nn.SiLU(),torch.nn.Linear(384,36))
+
+    @staticmethod
+    def phase(k,K):
+        p = (k.float()/K)[:,None]
+        j = torch.arange(1,5,device=k.device,dtype=torch.float32)[None]
+        return torch.cat((p,torch.sin(2*math.pi*j*p),torch.cos(2*math.pi*j*p)),1)
+
+    def forward(self,x):
+        return self.net(((x-self.mean)/self.scale).clamp(-6,6))
+
+
+def distill(env,starts,cfg,level,rand,out_path,label):
+    """DAgger: the scripted tracker labels every visited state; the network increasingly drives."""
+    K = len(env.t_ref['goal'])
+    T = cfg.eval_steps
+    stride = 3
+    X,Y = [],[]
+    net = None
+    report = []
+
+    def rollout(beta,collect,seed):
+        torch.manual_seed(seed)
+        c = np.zeros(len(STRATA),dtype=int)
+        c[0] = env.n
+        s,strata = starts.sample(c)
+        env.reset_mixed(s,strata==0,level,rand)
+        if cfg.audit_every>1:
+            env.budget.fill_(1e9)
+        obs = env.observe()
+        env.t_mix = float(beta)
+        t0 = time.monotonic()
+        for t in range(T):
+            x = torch.cat((obs,DistillNet.phase(env.t_k,K)),1)
+            alive = ~env.bad
+            with torch.no_grad():
+                a = net(x) if (net is not None and beta<1) else torch.zeros(env.n,36,device=env.dev)
+            obs,_,_,_ = env.step2(a)
+            if collect and t%stride==0 and alive.any():
+                X.append(x[alive].half())
+                Y.append(env.t_label[alive].float())
+        env.check()
+        env.t_mix = None
+        r = dict(beta=beta,alive=round(float((~env.bad).float().mean()),4),
+                 strict_alive=round(float((~env.strict_bad).float().mean()),4),
+                 rates=dict(zip(EVENTS,np.round(env.latched.float().mean(0).cpu().numpy(),4).tolist(),strict=True)),
+                 causes=dict(zip(CAUSES,torch.bincount(env.cause,minlength=len(CAUSES)).tolist(),strict=True)),
+                 seconds=round(time.monotonic()-t0,1))
+        print('DISTILL_ROLLOUT',label,json.dumps(r),flush=True)
+        return r
+
+    def fit(steps):
+        nonlocal net
+        x = torch.cat(X)
+        y = torch.cat(Y)
+        if net is None:
+            net = DistillNet(x.shape[1]).to(env.dev)
+            xf = x[torch.randint(len(x),(min(len(x),400000),),device=env.dev)].float()
+            net.mean.copy_(xf.mean(0))
+            net.scale.copy_(xf.std(0).clamp_min(1e-3))
+        opt = torch.optim.AdamW(net.parameters(),lr=1e-3,weight_decay=1e-5)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt,steps)
+        t0 = time.monotonic()
+        for i in range(steps):
+            idx = torch.randint(len(x),(8192,),device=env.dev)
+            loss = (net(x[idx].float())-y[idx]).square().mean()
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            sched.step()
+        print('DISTILL_FIT',label,json.dumps(dict(samples=len(x),loss=float(loss),seconds=round(time.monotonic()-t0,1))),flush=True)
+        return float(loss)
+
+    report.append(dict(stage='tracker',**rollout(1.,True,EVAL_SEED)))
+    for it,beta in enumerate((.5,.2,0.)):
+        loss = fit(6000 if it==0 else 4000)
+        report.append(dict(stage=f'dagger{it}',loss=loss,**rollout(beta,True,EVAL_SEED+1+it)))
+    loss = fit(6000)
+    report.append(dict(stage='final',loss=loss,**rollout(0.,False,EVAL_SEED+17)))
+    out_path.parent.mkdir(parents=True,exist_ok=True)
+    torch.save(dict(state_dict=net.state_dict(),inputs=int(net.mean.shape[0]),phase_rows=K,phase=DistillNet.PHASE,
+                    config=asdict(cfg),report=report,label=label),out_path)
+    print('DISTILL_SAVED',str(out_path),flush=True)
+    return report
 
 
 class Curriculum:
@@ -1784,7 +1886,7 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             # Scripted tracker alone (no policy) from parking for eval_steps decisions.
             level,rand = (1.,1.) if mode.startswith('track_full') else dict(track_clean=(0.,0.),track_physics=(0.,1.),
                                                                             track_cycle=(0.,0.),track_cycle_physics=(0.,1.),
-                                                                            track_cycle_full=(1.,1.))[mode]
+                                                                            track_cycle_full=(1.,1.)).get(mode,(0.,0.))
             # Exploration-noise sensitivity: N(0, 0.01) on all action dims or on one group.
             group = dict(track_full_noise=(0,36),track_full_pink=(0,36),track_full_pink_body=(14,36),
                          track_full_red_body=(14,36),track_full_noise_hands=(0,14),track_full_noise_arms=(14,28),
@@ -1801,6 +1903,10 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             c[0] = env.n
             s,strata = starts.sample(c)
             env.reset_mixed(s,strata==0,level,rand)
+            if mode.startswith('track_distill'):
+                lv = 1. if mode.endswith('_full') else 0.
+                out[mode] = distill(env,starts,cfg,lv,lv,Path('/runs/distill')/f'{cfg.distill_label or mode}.pt',cfg.distill_label or mode)
+                continue
             T = cfg.eval_steps
             # Episode layout of each world relative to the demonstrator (basket shift, yaw) and the station.
             lay_shift,lay_R = env.t_layout[0].clone(),env.t_layout[1].clone()
