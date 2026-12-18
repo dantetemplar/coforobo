@@ -96,6 +96,11 @@ class Cycle:
         self.skin = WarpSkin(sim,prefix='')
         self.contacts = Contacts(sim)
         self.bed = CycleBed(sim,bed)
+        # Task tolerances (defaults: the v1/audit rules). A subclass may set self.tol before this
+        # constructor; the values are baked into the captured CUDA graph.
+        tol = {**dict(level_deg=3.,seat_m=.006,quiet=.015,lost=.02),**getattr(self,'tol',{})}
+        self.tol = tol
+        self.bed.tilt_deg = tol['level_deg']
         self.station = StationGeometry(m,self.dev)
         self.xyz = wp.to_torch(sim.wp_data.xpos)
         self.quat = wp.to_torch(sim.wp_data.xquat)
@@ -177,7 +182,7 @@ class Cycle:
         self.applied[:,self.vel] = (pd+extra).clamp(self.force_lo,self.force_hi)-pd
         self.pose.copy_(w.qpos[:,-14:-7])
         travel = w.qpos[:,self.station.travel].clone()
-        quiet = w.qvel.abs().amax(1)<.015
+        quiet = w.qvel.abs().amax(1)<self.tol['quiet']
         mw.step2(m,d)
         self.invalid.logical_or_((w.nacon[0]>d.naconmax)|(w.nefc>d.njmax).any()|w.overflow.any()
                                  |~torch.isfinite(w.qpos).all()|~torch.isfinite(w.qvel).all())
@@ -189,9 +194,9 @@ class Cycle:
         mat = loads[:,6]+loads[:,7]
         pos = self.pose[:,:3]
         height = pos[:,2]-self.ref[:,2]
-        level = 1-2*(self.pose[:,4:6]**2).sum(1)>=math.cos(math.radians(3.))
+        level = 1-2*(self.pose[:,4:6]**2).sum(1)>=math.cos(math.radians(self.tol['level_deg']))
         picked = (self.status[:,0]>0)|(grip & (mat<.1) & level & (height>.110) & (support<.25))
-        seated = picked & grip & level & ((pos-self.chute).norm(dim=1)<.006) & (support>.25)
+        seated = picked & grip & level & ((pos-self.chute).norm(dim=1)<self.tol['seat_m']) & (support>.25)
         pressed = torch.where((travel>=.004)&(pad>.2),self.status[:,1]+1,0.)
         dose = (self.status[:,2]+((pressed>=80)|(self.status[:,2]>0))).clamp_max(3500.)
         centre = pos-self.station.xyz[3]
@@ -324,8 +329,8 @@ class Cycle:
             self.ms += 1
             if self.ms%10==0:
                 self.bed.advance(self.pose,self.chute,self.status[:,2],~self.bad)
-                self.bad.logical_or_(self.bed.bad|(self.bed.lost>.02))
-                self.strict_bad.logical_or_(self.bed.bad|(self.bed.lost>.02))
+                self.bad.logical_or_(self.bed.bad|(self.bed.lost>self.tol['lost']))
+                self.strict_bad.logical_or_(self.bed.bad|(self.bed.lost>self.tol['lost']))
         self.count += 1
         self.touch.copy_(self.skin.tensor().flatten(1))
         now = self.progress()

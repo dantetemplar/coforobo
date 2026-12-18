@@ -101,6 +101,11 @@ class Config:
     tracker_level_until: int = 1712
     tracker_level_gain: float = .3
     distill_label: str = ''
+    # Task tolerances (defaults = audit rules): basket tilt, chute alignment, return stillness, coffee loss.
+    tol_level_deg: float = 3.
+    tol_seat_m: float = .006
+    tol_quiet: float = .015
+    tol_lost: float = .02
     contact_cost: float = 1.
     relax_until: float = .4
     strict_at: float = .85
@@ -679,6 +684,7 @@ class Cycle2(Cycle):
         self.capacity = torch.zeros((),dtype=torch.bool,device='cuda:0')
         self.contact_ms = torch.zeros(n,device='cuda:0')
         self.budget = torch.zeros((),device='cuda:0')
+        self.tol = dict(level_deg=cfg.tol_level_deg,seat_m=cfg.tol_seat_m,quiet=cfg.tol_quiet,lost=cfg.tol_lost)
         super().__init__(n,seed)
         # Contacts are judged by the budget below (budget 0 reproduces the v1 rule exactly).
         self.fatal.fill_(False)
@@ -1011,8 +1017,8 @@ class Cycle2(Cycle):
         grip = loads[:,:3].amin(1)>.5
         st = self.status
         pos = self.pose[:,:3]
-        level = 1-2*(self.pose[:,4:6]**2).sum(1)>=math.cos(math.radians(3.))
-        seated = (st[:,0]>0)&grip&level&((pos-self.chute).norm(dim=1)<.006)&(loads[:,3:5].sum(1)>.25)
+        level = 1-2*(self.pose[:,4:6]**2).sum(1)>=math.cos(math.radians(self.tol['level_deg']))
+        seated = (st[:,0]>0)&grip&level&((pos-self.chute).norm(dim=1)<self.tol['seat_m'])&(loads[:,3:5].sum(1)>.25)
         return torch.stack((reach,touch,grip,st[:,0]>0,seated,st[:,2]>=3500,st[:,4]>0,
                             self.bed.bound,self.pressed,self.released),1)
 
@@ -1136,6 +1142,7 @@ def distill_gru(env,starts,cfg,level,rand,out_path,label,keep=512,burn=32,span=6
         print('DISTILL_ROLLOUT',label,json.dumps(r),flush=True)
         return r
 
+    @torch.enable_grad()
     def fit(steps,batch=256):
         nonlocal net
         if net is None:
@@ -1218,6 +1225,7 @@ def distill(env,starts,cfg,level,rand,out_path,label):
         print('DISTILL_ROLLOUT',label,json.dumps(r),flush=True)
         return r
 
+    @torch.enable_grad()
     def fit(steps):
         nonlocal net
         x = torch.cat(X)

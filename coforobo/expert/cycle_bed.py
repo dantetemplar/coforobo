@@ -146,7 +146,7 @@ class CycleBed:
         self.flight(pos,rot,chute,dose,live)
         # Fail invalid tilt before continuing. Live loaded runs must remain
         # within 3 degrees, where the original avalanche law uses four passes.
-        self.bad.logical_or_(live & (self.fill>0) & (rot[:,2,2]<np.cos(np.deg2rad(3))))
+        self.bad.logical_or_(live & (self.fill>0) & (rot[:,2,2]<np.cos(np.deg2rad(getattr(self,'tilt_deg',3.)))))
         normal = (-g[:,2:3]).clamp_min(2.)
         xy = w[:,:2]
         angular = self.points[None]*w.square().sum(1)[:,None,None]-(xy@self.points.T)[:,:,None]*xy[:,None]
