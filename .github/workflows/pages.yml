@@ -1,0 +1,49 @@
+name: Publish presentation
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/презентация.html'
+      - 'docs/vendor/**'
+      - 'media/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+          sparse-checkout: |
+            docs
+            media
+          persist-credentials: false
+      - name: Assemble static site
+        run: |
+          mkdir _site
+          sed 's|\.\./media/|media/|g' docs/презентация.html > _site/index.html
+          cp -R docs/vendor media _site/
+          if grep -rl '^version https://git-lfs.github.com/spec/v1' _site/media; then
+            echo 'Unresolved Git LFS pointer in media' >&2
+            exit 1
+          fi
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - uses: actions/deploy-pages@v4
+        id: deploy
