@@ -1759,8 +1759,16 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             pairs_seen = Counter()
             servo_trace = []
             stage_trace = []
+            grasp_v = grasp_R = serr = None
             for t in range(T):
                 env.step2(keep*eps[t])
+                if t==200:
+                    # Basket in the left hand-mount frame after the lift: the grasp each world ended up with.
+                    R_h = matrix(env.quat[:,env.left].double()).float()
+                    grasp_v = torch.einsum('nji,nj->ni',R_h,env.pose[:,:3]-env.xyz[:,env.left])
+                    grasp_R = R_h.transpose(1,2)@matrix(env.pose[:,3:7].double()).float()
+                if cfg.tracker_servo_until>0 and t==cfg.tracker_servo_until-1 and '_err' in env.t_ref:
+                    serr = env.t_ref['_err'][0].clone()
                 first = torch.where((first<0)&env.latched,t/30.,first)
                 now = (died<0)&env.bad
                 died = torch.where(now,t/30.,died)
@@ -1838,7 +1846,24 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
                             seated=round(float(seated_[mm].float().mean()),2),alive=round(float(ok[mm].float().mean()),2),
                             contact=round(float((env.cause[mm]==CAUSES.index('contact')).float().mean()),2),
                             grip_lost=round(float((env.cause[mm]==CAUSES.index('grip_lost')).float().mean()),2))
-            out[mode] = dict(at_death=at_death,foreign=pairs_seen.most_common(10),servo_trace=servo_trace,stage_trace=stage_trace,by_layout=by_layout,alive=float(ok.float().mean()),alive_at=alive_at,
+            # Outcomes by tercile of the grasp deviation (from the world nearest the demonstrator layout)
+            # and of the servo position error when the servo freezes.
+            by_factor = {}
+            def terciles(name,x):
+                q_ = torch.quantile(x,torch.tensor([1/3,2/3],device=env.dev))
+                b_ = torch.bucketize(x,q_)
+                by_factor[name] = [dict(upto=round(float(q_[i_]),4) if i_<2 else round(float(x.max()),4),
+                                        seated=round(float(seated_[b_==i_].float().mean()),3),
+                                        alive=round(float(ok[b_==i_].float().mean()),3),
+                                        grip_lost=round(float((env.cause[b_==i_]==CAUSES.index('grip_lost')).float().mean()),3))
+                                   for i_ in range(3)]
+            if grasp_v is not None:
+                c0 = int((lay_shift.norm(dim=1)+torch.deg2rad(lay_yaw.abs())*.1).argmin())
+                terciles('grasp_pos',(grasp_v-grasp_v[c0]).norm(dim=1))
+                terciles('grasp_rot_deg',torch.rad2deg(rotvec(grasp_R@grasp_R[c0].T.expand_as(grasp_R)).norm(dim=1)))
+            if serr is not None:
+                terciles('servo_err_at_freeze',serr)
+            out[mode] = dict(at_death=at_death,foreign=pairs_seen.most_common(10),servo_trace=servo_trace,stage_trace=stage_trace,by_layout=by_layout,by_factor=by_factor,alive=float(ok.float().mean()),alive_at=alive_at,
                              rates=dict(zip(EVENTS,np.round(env.latched.float().mean(0).cpu().numpy(),4).tolist(),strict=True)),
                              median_s=when,died_quantiles=cause_time,
                              chute_dist_alive=[round(float(q),4) for q in torch.quantile(chute[ok],torch.tensor([.1,.5,.9],device=env.dev))] if ok.any() else None,
