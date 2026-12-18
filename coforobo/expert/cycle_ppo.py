@@ -355,9 +355,11 @@ TRACKER_TEACHER = dict(tracker_rows=370,tracker_fb=.3,tracker_servo_from=145,tra
 # loop, level hold after the dose, right-arm retarget, Warp-audit sampling of the task rules and relaxed
 # tolerances (tilt 8 deg, chute 10 mm, return stillness .06, coffee loss 5 %). 2048 worlds, full layout and
 # physics randomization: seated .916, full dose .335, return .328; returned worlds still fail in tamping.
+# The 4 mm insertion clearance over the fork rails doubles the full dose within 20 s (.333 -> .709).
 TRACKER_TEACHER_FULL = dict(TRACKER_TEACHER,tracker_rows=1793,eval_steps=1790,tracker_right=True,tracker_seat=True,
                             tracker_seat_step=.0003,tracker_seat_lo=1.5,tracker_seat_hi=6.,tracker_level_from=560,
-                            audit_every=20,tol_level_deg=8.,tol_seat_m=.01,tol_quiet=.06,tol_lost=.05)
+                            tracker_insert_lift=.004,audit_every=20,tol_level_deg=8.,tol_seat_m=.01,tol_quiet=.06,
+                            tol_lost=.05)
 
 
 def wpinv(J,q,limits,margin=0.):
