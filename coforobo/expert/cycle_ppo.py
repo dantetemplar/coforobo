@@ -181,6 +181,9 @@ class Config:
     # Grip loop: close the left fingers further (demo closing direction) while the weakest
     # handle-finger load is below tracker_grip_lo; relax slowly above tracker_grip_hi.
     tracker_grip: bool = False
+    # Stance channels (AMO 28:36) reproduce the demonstrator's absolute torso attitude and pelvis height
+    # (the bank has no stance labels; zeros keep the torso upright while the demonstrator leans up to 9 deg).
+    tracker_stance: bool = False
     tracker_limit_weight: float = 0.   # wpinv margin (rad); .2 avoids the left wrist pitch limit at the seat
     tracker_grip_lo: float = 1.5
     tracker_grip_hi: float = 4.
@@ -394,6 +397,20 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0,li
     if hold.any():
         last = int(np.flatnonzero(hold)[-1])
         held[grip_row+10:last-10] = 1.
+    # Torso attitude = pelvis attitude + waist joints; standing() takes it as absolute targets
+    # (.15 rad per unit roll, .25 rad per unit pitch and yaw) and the pelvis height at .025 m per unit.
+    quat = qpos[:,3:7]
+    w_,x_,y_,z_ = quat.T
+    roll = np.arctan2(2*(w_*x_+y_*z_),1-2*(x_*x_+y_*y_))
+    pitch = np.arcsin(np.clip(2*(w_*y_-z_*x_),-1,1))
+    yaw = np.arctan2(2*(w_*z_+x_*y_),1-2*(y_*y_+z_*z_))
+    waist = qpos[:,[model.jnt_qposadr[model.joint(n).id] for n in ('waist_yaw_joint','waist_roll_joint','waist_pitch_joint')]]
+    stance = np.zeros((rows,8))
+    stance[:,0] = (roll+waist[:,1])/.15
+    stance[:,1] = (pitch+waist[:,2])/.25
+    stance[:,2] = (yaw+waist[:,0])/.25
+    stance[:,3] = (qpos[:,2]-1.04252)/.025
+    stance = np.clip(stance,-1,1)
     d.qpos[:] = qpos[0]
     mj.mj_kinematics(model,d)
     site = model.site('dose_target')
@@ -401,7 +418,7 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0,li
     return dict(goal=goal,pinv=pinv,wrist=wrist,weight=weight,anchor=qpos[0,-14:-7].copy(),
                 obj=qpos[:,-14:-7].copy(),tick=np.asarray(data['tick'][:rows]),
                 pinv_r=pinv_r,wrist_r=wrist_r,weight_r=weight_r,anchor_r=qpos[0,-7:].copy(),
-                ws=ws,ws_r=ws_r,chute0=chute0,seat=seat,close=close,held=held)
+                ws=ws,ws_r=ws_r,chute0=chute0,seat=seat,close=close,held=held,stance=stance)
 
 
 def layout(pose,anchor,retarget):
@@ -525,6 +542,8 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None,
         ff = ref['goal'][k]-ref['goal'][(k-1).clamp_min(0)]
         e = cfg.tracker_fb*e+(1-cfg.tracker_fb)*ff
     b[:,:28] = (e/.1).clamp(-1,1)
+    if cfg.tracker_stance:
+        b[:,28:36] = ref['stance'][k]
     # The env's finger dead zone is part of the interface: pre-compensate it.
     return unshape(b,cfg.hand_deadband,cfg.hand_label_tol)
 
