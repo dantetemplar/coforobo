@@ -184,6 +184,7 @@ class Config:
     # Stance channels (AMO 28:36) reproduce the demonstrator's absolute torso attitude and pelvis height
     # (the bank has no stance labels; zeros keep the torso upright while the demonstrator leans up to 9 deg).
     tracker_stance: bool = False
+    tracker_stance_mask: tuple = (1.,1.,1.,1.)   # per-channel scale of roll, pitch, yaw, height
     tracker_limit_weight: float = 0.   # wpinv margin (rad); .2 avoids the left wrist pitch limit at the seat
     tracker_grip_lo: float = 1.5
     tracker_grip_hi: float = 4.
@@ -552,6 +553,7 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None,
     b[:,:28] = (e/.1).clamp(-1,1)
     if cfg.tracker_stance:
         b[:,28:36] = ref['stance'][k]
+        b[:,28:32] = b[:,28:32]*b.new_tensor(cfg.tracker_stance_mask)
     # The env's finger dead zone is part of the interface: pre-compensate it.
     return unshape(b,cfg.hand_deadband,cfg.hand_label_tol)
 
