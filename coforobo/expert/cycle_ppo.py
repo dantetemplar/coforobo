@@ -1053,6 +1053,118 @@ class DistillNet(torch.nn.Module):
         return self.net(((x-self.mean)/self.scale).clamp(-6,6))
 
 
+class DistillGRU(torch.nn.Module):
+    """Recurrent privileged teacher: the hidden state can carry what the tracker integrates
+    (basket servo, seat offset, finger squeeze, approach correction)."""
+
+    def __init__(self,inputs,hidden=512):
+        super().__init__()
+        self.register_buffer('mean',torch.zeros(inputs))
+        self.register_buffer('scale',torch.ones(inputs))
+        self.hidden = hidden
+        self.enc = torch.nn.Sequential(torch.nn.Linear(inputs,512),torch.nn.SiLU())
+        self.gru = torch.nn.GRU(512,hidden,batch_first=True)
+        self.head = torch.nn.Sequential(torch.nn.Linear(hidden+512,384),torch.nn.SiLU(),torch.nn.Linear(384,36))
+
+    def forward(self,x,h=None):
+        """x (batch, time, inputs) -> commands (batch, time, 36), final hidden (1, batch, hidden)."""
+        e = self.enc(((x-self.mean)/self.scale).clamp(-6,6))
+        y,h = self.gru(e,h)
+        return self.head(torch.cat((y,e),-1)),h
+
+
+def distill_gru(env,starts,cfg,level,rand,out_path,label,keep=512,burn=32,span=64):
+    """DAgger with a GRU student: full trajectories of the first `keep` worlds, truncated BPTT."""
+    K = len(env.t_ref['goal'])
+    T = cfg.eval_steps
+    X,Y,M = [],[],[]
+    net = None
+    report = []
+
+    def rollout(beta,collect,seed):
+        torch.manual_seed(seed)
+        c = np.zeros(len(STRATA),dtype=int)
+        c[0] = env.n
+        s,strata = starts.sample(c)
+        env.reset_mixed(s,strata==0,level,rand)
+        if cfg.audit_every>1:
+            env.budget.fill_(1e9)
+        obs = env.observe()
+        env.t_mix = float(beta)
+        h = None
+        xs,ys,ms = [],[],[]
+        t0 = time.monotonic()
+        for t in range(T):
+            x = torch.cat((obs,DistillNet.phase(env.t_k,K)),1)
+            alive = ~env.bad
+            with torch.no_grad():
+                if net is not None and beta<1:
+                    a,h = net(x[:,None],h)
+                    a = a[:,0]
+                else:
+                    a = torch.zeros(env.n,36,device=env.dev)
+            obs,_,_,_ = env.step2(a)
+            if collect:
+                xs.append(x[:keep].half())
+                ys.append(env.t_label[:keep].float())
+                ms.append(alive[:keep])
+        env.check()
+        env.t_mix = None
+        if collect:
+            X.append(torch.stack(xs))
+            Y.append(torch.stack(ys))
+            M.append(torch.stack(ms))
+        r = dict(beta=beta,alive=round(float((~env.bad).float().mean()),4),
+                 strict_alive=round(float((~env.strict_bad).float().mean()),4),
+                 rates=dict(zip(EVENTS,np.round(env.latched.float().mean(0).cpu().numpy(),4).tolist(),strict=True)),
+                 causes=dict(zip(CAUSES,torch.bincount(env.cause,minlength=len(CAUSES)).tolist(),strict=True)),
+                 seconds=round(time.monotonic()-t0,1))
+        print('DISTILL_ROLLOUT',label,json.dumps(r),flush=True)
+        return r
+
+    def fit(steps,batch=256):
+        nonlocal net
+        if net is None:
+            xf = X[0].flatten(0,1).float()
+            xf = xf[torch.randint(len(xf),(min(len(xf),400000),),device=env.dev)]
+            net = DistillGRU(xf.shape[1]).to(env.dev)
+            net.mean.copy_(xf.mean(0))
+            net.scale.copy_(xf.std(0).clamp_min(1e-3))
+        opt = torch.optim.AdamW(net.parameters(),lr=6e-4,weight_decay=1e-5)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt,steps)
+        L = burn+span
+        t0 = time.monotonic()
+        for i in range(steps):
+            j = int(torch.randint(len(X),()))
+            w = torch.randint(X[j].shape[1],(batch,),device=env.dev)
+            s0 = torch.randint(-burn,X[j].shape[0]-L+1,(batch,),device=env.dev)
+            tt = (s0[:,None]+torch.arange(L,device=env.dev)[None]).clamp_min(0)
+            x,y,m = X[j][tt,w[:,None]].float(),Y[j][tt,w[:,None]],M[j][tt,w[:,None]]
+            m = m&(torch.arange(L,device=env.dev)[None]>=burn)&(s0[:,None]+torch.arange(L,device=env.dev)[None]>=0)
+            pred,_ = net(x)
+            loss = ((pred-y).square().mean(-1)*m).sum()/m.sum().clamp_min(1)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(),1.)
+            opt.step()
+            sched.step()
+        print('DISTILL_FIT',label,json.dumps(dict(sequences=sum(x_.shape[1] for x_ in X),loss=float(loss),
+                                                  seconds=round(time.monotonic()-t0,1))),flush=True)
+        return float(loss)
+
+    report.append(dict(stage='tracker',**rollout(1.,True,EVAL_SEED)))
+    for it,beta in enumerate((.5,.2,0.)):
+        loss = fit(3000 if it==0 else 2000)
+        report.append(dict(stage=f'dagger{it}',loss=loss,**rollout(beta,True,EVAL_SEED+1+it)))
+    loss = fit(3000)
+    report.append(dict(stage='final',loss=loss,**rollout(0.,False,EVAL_SEED+17)))
+    out_path.parent.mkdir(parents=True,exist_ok=True)
+    torch.save(dict(state_dict=net.state_dict(),kind='gru',inputs=int(net.mean.shape[0]),hidden=net.hidden,phase_rows=K,
+                    phase=DistillNet.PHASE,config=asdict(cfg),report=report,label=label),out_path)
+    print('DISTILL_SAVED',str(out_path),flush=True)
+    return report
+
+
 def distill(env,starts,cfg,level,rand,out_path,label):
     """DAgger: the scripted tracker labels every visited state; the network increasingly drives."""
     K = len(env.t_ref['goal'])
@@ -1905,7 +2017,8 @@ def probe(banks,cfg: Config,*,worlds=2048,steps=60,seed=4217,modes=('hold','repl
             env.reset_mixed(s,strata==0,level,rand)
             if mode.startswith('track_distill'):
                 lv = 1. if mode.endswith('_full') else 0.
-                out[mode] = distill(env,starts,cfg,lv,lv,Path('/runs/distill')/f'{cfg.distill_label or mode}.pt',cfg.distill_label or mode)
+                fn = distill_gru if 'gru' in mode else distill
+                out[mode] = fn(env,starts,cfg,lv,lv,Path('/runs/distill')/f'{cfg.distill_label or mode}.pt',cfg.distill_label or mode)
                 continue
             T = cfg.eval_steps
             # Episode layout of each world relative to the demonstrator (basket shift, yaw) and the station.
