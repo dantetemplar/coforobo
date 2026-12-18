@@ -95,6 +95,11 @@ class Config:
     # grip, seating and pressing are sampled every audit_every ms (20 = 50 Hz) and non-whitelisted
     # contacts are not fatal. The per-millisecond rules are still reported as strict_alive.
     audit_every: int = 1
+    # Level hold: from this row (0 = off) until tracker_level_until, the basket servo also turns the
+    # left wrist about the basket centre so the basket axis stays vertical (full basket, return, mat).
+    tracker_level_from: int = 0
+    tracker_level_until: int = 1712
+    tracker_level_gain: float = .3
     distill_label: str = ''
     contact_cost: float = 1.
     relax_until: float = .4
@@ -591,6 +596,15 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None,
         else:
             leak = cfg.tracker_servo_leak
         nxt = servo*(1-leak)+dq
+        if cfg.tracker_level_from>0:
+            zb = cur_R[:,:,2]
+            e_lv = torch.cross(zb,zb.new_tensor([0.,0.,1.]).expand_as(zb),dim=1)
+            arm_w = wpose[0]-pose[:,:3] if wpose is not None else arm
+            dq_l = cfg.tracker_level_gain*torch.einsum('nij,nj->ni',ref['pinv'][now],
+                                                         torch.cat((torch.cross(e_lv,arm_w,dim=1),e_lv),1))
+            dq_l = dq_l*(.005/dq_l.norm(dim=1,keepdim=True).clamp_min(.005))
+            act = ((now>=cfg.tracker_level_from)&(now<cfg.tracker_level_until))[:,None]
+            nxt = nxt+torch.where(act,dq_l,0.)
         nxt = nxt*(cfg.tracker_servo_cap/nxt.norm(dim=1,keepdim=True).clamp_min(cfg.tracker_servo_cap))
         servo.copy_(torch.where(on,nxt,0.))
         ref['_err'] = (e_pos.norm(dim=1),e_rot.norm(dim=1),servo.norm(dim=1))
