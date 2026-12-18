@@ -425,6 +425,12 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0,li
     stance[:,1] = (pitch+waist[:,2])/.25
     stance[:,2] = (yaw+waist[:,0])/.25
     stance[:,3] = (qpos[:,2]-1.04252)/.025
+    # Zero stance commands already reproduce the demonstrator's posture up to the seat (absolute
+    # targets double the lean: the thumb hits the mat at the grasp); command only the change
+    # relative to the pick-and-carry posture (median over rows before the seat).
+    first = int(rest[0]) if len(rest) else rows
+    stance[:,:3] -= np.median(stance[:max(1,first),:3],axis=0)
+    stance[:,3] = 0.
     stance = np.clip(stance,-1,1)
     d.qpos[:] = qpos[0]
     mj.mj_kinematics(model,d)
