@@ -184,6 +184,11 @@ class Config:
     # Stance channels (AMO 28:36) reproduce the demonstrator's absolute torso attitude and pelvis height
     # (the bank has no stance labels; zeros keep the torso upright while the demonstrator leans up to 9 deg).
     tracker_stance: bool = False
+    # Object-centric approach servo: drive the left wrist toward basket pose x demonstrator wrist-in-basket
+    # pose from row tracker_approach_from until 5 rows before the grip; the correction then fades with the
+    # layout weight. 0 = off.
+    tracker_approach_from: int = 0
+    tracker_approach_gain: float = .3
     tracker_stance_mask: tuple = (1.,1.,1.,1.)   # per-channel scale of roll, pitch, yaw, height
     tracker_limit_weight: float = 0.   # wpinv margin (rad); .2 avoids the left wrist pitch limit at the seat
     tracker_grip_lo: float = 1.5
@@ -352,6 +357,9 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0,li
     body_r = model.body('right_wrist_yaw_link').id
     dofs_r = model.jnt_dofadr[model.actuator_trnid[amo[21:28],0]]
     pinv_r,wrist_r = np.empty((rows,7,6)),np.empty((rows,3))
+    # Demonstrator's left wrist in the basket frame (object-centric approach servo).
+    rel_p,rel_R = np.empty((rows,3)),np.empty((rows,3,3))
+    bq = qpos[:,-14:-7]
     for k in range(rows):
         d.qpos[:] = qpos[k]
         mj.mj_kinematics(model,d)
@@ -360,6 +368,11 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0,li
         J = np.r_[jp,jr][:,dofs]
         pinv[k] = wpinv(J,goal[k,14:21],model.actuator_ctrlrange[amo[14:21]],limit_weight)
         wrist[k] = d.xpos[body]
+        Rb = np.empty(9)
+        mj.mju_quat2Mat(Rb,bq[k,3:7])
+        Rb = Rb.reshape(3,3)
+        rel_p[k] = Rb.T@(d.xpos[body]-bq[k,:3])
+        rel_R[k] = Rb.T@d.xmat[body].reshape(3,3)
         mj.mj_jacBody(model,d,jp,jr,body_r)
         J = np.r_[jp,jr][:,dofs_r]
         pinv_r[k] = wpinv(J,goal[k,21:28],model.actuator_ctrlrange[amo[21:28]],limit_weight)
@@ -439,7 +452,8 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0,li
     return dict(goal=goal,pinv=pinv,wrist=wrist,weight=weight,anchor=qpos[0,-14:-7].copy(),
                 obj=qpos[:,-14:-7].copy(),tick=np.asarray(data['tick'][:rows]),
                 pinv_r=pinv_r,wrist_r=wrist_r,weight_r=weight_r,anchor_r=qpos[0,-7:].copy(),
-                ws=ws,ws_r=ws_r,chute0=chute0,seat=seat,close=close,held=held,stance=stance,landing=landing)
+                ws=ws,ws_r=ws_r,chute0=chute0,seat=seat,close=close,held=held,stance=stance,landing=landing,
+                rel_p=rel_p,rel_R=rel_R,grip_row=np.full(1,grip_row))
 
 
 def layout(pose,anchor,retarget):
@@ -484,7 +498,7 @@ def foreign_pairs(env,mask,top=8):
 
 
 def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None,support=None,dz=None,
-                 grip=None,g=None):
+                 grip=None,g=None,wpose=None,aps=None):
     """Proportional command regulator toward the (retargeted) demonstrator goal of the next row.
 
     With pose and servo (n,7) state: closed-loop correction of the left arm toward the
@@ -510,6 +524,21 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None,
         down = torch.zeros(len(k),6,device=dz.device)
         down[:,2] = dz[:,0]
         target[:,14:21] += torch.einsum('nij,nj->ni',ref['pinv'][k],down)
+    if cfg.tracker_approach_from>0 and wpose is not None and aps is not None and pose is not None:
+        Rb = matrix(pose[:,3:7].double()).float()
+        goal_p = pose[:,:3]+torch.einsum('nij,nj->ni',Rb,ref['rel_p'][now])
+        goal_R = Rb@ref['rel_R'][now]
+        e_pos = goal_p-wpose[0]
+        e_rot = rotvec(goal_R@wpose[1].transpose(1,2))
+        dq = cfg.tracker_approach_gain*torch.einsum('nij,nj->ni',ref['pinv'][now],torch.cat((e_pos,e_rot),1))
+        dq = dq*(.01/dq.norm(dim=1,keepdim=True).clamp_min(.01))
+        active = ((now>=cfg.tracker_approach_from)&(now<ref['grip_row'][0].long()-5))[:,None]
+        nxt = aps+dq
+        nxt = nxt*(.3/nxt.norm(dim=1,keepdim=True).clamp_min(.3))
+        aps.copy_(torch.where(active,nxt,aps))
+        fade = torch.where(now<ref['grip_row'][0].long(),1.,ref['weight'][k])
+        target[:,14:21] += fade[:,None]*aps
+        ref['_aerr'] = (e_pos.norm(dim=1),e_rot.norm(dim=1))
     if cfg.tracker_grip and g is not None and grip is not None:
         on = ref['held'][now]>0
         lo = cfg.tracker_grip_lo
@@ -673,6 +702,8 @@ class Cycle2(Cycle):
         self.t_servo = torch.zeros(self.n,7,device=self.dev)
         self.t_dz = torch.zeros(self.n,2,device=self.dev)
         self.t_g = torch.zeros(self.n,device=self.dev)
+        self.t_aps = torch.zeros(self.n,7,device=self.dev)
+        self.t_wrist_id = self.m.body('left_wrist_yaw_link').id
         self.t_layout = layout(self.w.qpos[:,-14:-7],self.t_anchor,False)
         self.t_scale = torch.ones(36,device=self.dev)
         self.t_scale[14:] = self.cfg.residual_body_scale
@@ -722,6 +753,7 @@ class Cycle2(Cycle):
         self.t_servo.zero_()
         self.t_dz.zero_()
         self.t_g.zero_()
+        self.t_aps.zero_()
         shift,R = layout(self.w.qpos[:,-14:-7],self.t_anchor,self.t_retarget)
         pm = park_mask[:,None]
         eye = torch.eye(3,device=self.dev)
@@ -734,7 +766,8 @@ class Cycle2(Cycle):
         station = (self.station.xyz[2]-self.t_ref['chute0']).expand(self.n,-1)
         return tracker_base(self.t_ref,self.t_k,self.prev[:,self.amo[:28]],self.t_layout,self.t_anchor,self.cfg,
                             self.w.qpos[:,-14:-7],self.t_servo,station,self.contacts.loads[:,3:5].sum(1),self.t_dz,
-                            self.contacts.loads[:,:3].amin(1),self.t_g)
+                            self.contacts.loads[:,:3].amin(1),self.t_g,
+                            (self.xyz[:,self.t_wrist_id],matrix(self.quat[:,self.t_wrist_id].double()).float()),self.t_aps)
 
     def set_retarget(self,constants):
         c = constants
