@@ -344,6 +344,14 @@ TRACKER_TEACHER = dict(tracker_rows=370,tracker_fb=.3,tracker_servo_from=145,tra
                        tracker_station=True,tracker_grip=True,tracker_grip_seat_lo=4.,tracker_limit_weight=.2,
                        tracker_approach_from=90,tracker_obj_file='/runs/tracker/nominal_370.pt')
 
+# Full cycle (park -> pick -> seat -> button/dose -> return -> tamp -> park), 1790 decisions. Fast seat-hold
+# loop, level hold after the dose, right-arm retarget, Warp-audit sampling of the task rules and relaxed
+# tolerances (tilt 8 deg, chute 10 mm, return stillness .06, coffee loss 5 %). 2048 worlds, full layout and
+# physics randomization: seated .916, full dose .335, return .328; returned worlds still fail in tamping.
+TRACKER_TEACHER_FULL = dict(TRACKER_TEACHER,tracker_rows=1793,eval_steps=1790,tracker_right=True,tracker_seat=True,
+                            tracker_seat_step=.0003,tracker_seat_lo=1.5,tracker_seat_hi=6.,tracker_level_from=560,
+                            audit_every=20,tol_level_deg=8.,tol_seat_m=.01,tol_quiet=.06,tol_lost=.05)
+
 
 def wpinv(J,q,limits,margin=0.):
     """Right pseudo-inverse of a 6x7 arm Jacobian; with margin > 0, joints closer than margin (rad)
