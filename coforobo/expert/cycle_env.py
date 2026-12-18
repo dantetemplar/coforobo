@@ -98,7 +98,7 @@ class Cycle:
         self.bed = CycleBed(sim,bed)
         # Task tolerances (defaults: the v1/audit rules). A subclass may set self.tol before this
         # constructor; the values are baked into the captured CUDA graph.
-        tol = {**dict(level_deg=3.,seat_m=.006,quiet=.015,lost=.02),**getattr(self,'tol',{})}
+        tol = {**dict(level_deg=3.,seat_m=.006,seat_z=0.,support=.25,quiet=.015,lost=.02),**getattr(self,'tol',{})}
         self.tol = tol
         self.bed.tilt_deg = tol['level_deg']
         self.station = StationGeometry(m,self.dev)
@@ -196,7 +196,13 @@ class Cycle:
         height = pos[:,2]-self.ref[:,2]
         level = 1-2*(self.pose[:,4:6]**2).sum(1)>=math.cos(math.radians(self.tol['level_deg']))
         picked = (self.status[:,0]>0)|(grip & (mat<.1) & level & (height>.110) & (support<.25))
-        seated = picked & grip & level & ((pos-self.chute).norm(dim=1)<self.tol['seat_m']) & (support>.25)
+        off = pos-self.chute
+        if self.tol['seat_z']>0:
+            # Placed under the chute: horizontal and vertical windows; fork support only if required.
+            near = (off[:,:2].norm(dim=1)<self.tol['seat_m'])&(off[:,2].abs()<self.tol['seat_z'])
+        else:
+            near = off.norm(dim=1)<self.tol['seat_m']
+        seated = picked & grip & level & near & (support>self.tol['support'])
         pressed = torch.where((travel>=.004)&(pad>.2),self.status[:,1]+1,0.)
         dose = (self.status[:,2]+((pressed>=80)|(self.status[:,2]>0))).clamp_max(3500.)
         centre = pos-self.station.xyz[3]

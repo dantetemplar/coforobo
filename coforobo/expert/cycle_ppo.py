@@ -110,6 +110,8 @@ class Config:
     # Task tolerances (defaults = audit rules): basket tilt, chute alignment, return stillness, coffee loss.
     tol_level_deg: float = 3.
     tol_seat_m: float = .006
+    tol_seat_z: float = 0.          # > 0: seat_m is the horizontal window and this the vertical one
+    tol_support: float = .25        # fork support (N) needed to count as seated; < 0: not needed
     tol_quiet: float = .015
     tol_lost: float = .02
     contact_cost: float = 1.
@@ -709,7 +711,8 @@ class Cycle2(Cycle):
         self.capacity = torch.zeros((),dtype=torch.bool,device='cuda:0')
         self.contact_ms = torch.zeros(n,device='cuda:0')
         self.budget = torch.zeros((),device='cuda:0')
-        self.tol = dict(level_deg=cfg.tol_level_deg,seat_m=cfg.tol_seat_m,quiet=cfg.tol_quiet,lost=cfg.tol_lost)
+        self.tol = dict(level_deg=cfg.tol_level_deg,seat_m=cfg.tol_seat_m,seat_z=cfg.tol_seat_z,support=cfg.tol_support,
+                        quiet=cfg.tol_quiet,lost=cfg.tol_lost)
         super().__init__(n,seed)
         # Contacts are judged by the budget below (budget 0 reproduces the v1 rule exactly).
         self.fatal.fill_(False)
@@ -1043,7 +1046,10 @@ class Cycle2(Cycle):
         st = self.status
         pos = self.pose[:,:3]
         level = 1-2*(self.pose[:,4:6]**2).sum(1)>=math.cos(math.radians(self.tol['level_deg']))
-        seated = (st[:,0]>0)&grip&level&((pos-self.chute).norm(dim=1)<self.tol['seat_m'])&(loads[:,3:5].sum(1)>.25)
+        off = pos-self.chute
+        near = ((off[:,:2].norm(dim=1)<self.tol['seat_m'])&(off[:,2].abs()<self.tol['seat_z']) if self.tol['seat_z']>0
+                else off.norm(dim=1)<self.tol['seat_m'])
+        seated = (st[:,0]>0)&grip&level&near&(loads[:,3:5].sum(1)>self.tol['support'])
         return torch.stack((reach,touch,grip,st[:,0]>0,seated,st[:,2]>=3500,st[:,4]>0,
                             self.bed.bound,self.pressed,self.released),1)
 
