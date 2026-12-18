@@ -320,11 +320,11 @@ class TrackerAudit(torch.nn.Module):
 
 
 # Best scripted privileged teacher found so far (pick, carry, seat; 20 s probes on 2048 worlds,
-# domain scene, +-3 cm / +-12 deg basket layouts with physics randomization: picked .967, seated .706,
-# alive .644). The residual policy on top starts at zero. Use with Config(tracker=True, **TRACKER_TEACHER).
+# domain scene, +-3 cm / +-12 deg basket layouts with physics randomization: picked .967, seated .725,
+# alive .682). The residual policy on top starts at zero. Use with Config(tracker=True, **TRACKER_TEACHER).
 TRACKER_TEACHER = dict(tracker_rows=370,tracker_fb=.3,tracker_servo_from=145,tracker_servo_until=352,
                        tracker_servo_after=0.,tracker_servo_ref='nominal',tracker_servo_cap=.3,tracker_servo_gain=.6,
-                       tracker_station=True,tracker_grip=True,tracker_limit_weight=.2,
+                       tracker_station=True,tracker_grip=True,tracker_grip_seat_lo=4.,tracker_limit_weight=.2,
                        tracker_obj_file='/runs/tracker/nominal_370.pt')
 
 
