@@ -98,6 +98,7 @@ class Config:
     # Level hold: from this row (0 = off) until tracker_level_until, the basket servo also turns the
     # left wrist about the basket centre so the basket axis stays vertical (full basket, return, mat).
     tracker_level_from: int = 0
+    tracker_stance_from: int = 0    # with tracker_stance: apply the torso attitude only from this row
     tracker_level_until: int = 1712
     tracker_level_gain: float = .3
     distill_label: str = ''
@@ -623,6 +624,8 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None,
     if cfg.tracker_stance:
         b[:,28:36] = ref['stance'][k]
         b[:,28:32] = b[:,28:32]*b.new_tensor(cfg.tracker_stance_mask)
+        if cfg.tracker_stance_from>0:
+            b[:,28:36] = torch.where((now>=cfg.tracker_stance_from)[:,None],b[:,28:36],0.)
     # The env's finger dead zone is part of the interface: pre-compensate it.
     return unshape(b,cfg.hand_deadband,cfg.hand_label_tol)
 
