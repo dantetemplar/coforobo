@@ -189,6 +189,8 @@ class Config:
     tracker_grip_hi: float = 4.
     tracker_grip_step: float = .003
     tracker_grip_max: float = .2
+    # Higher finger-load floor around the landing on the fork (rows seat start -30 .. +60); 0 = off.
+    tracker_grip_seat_lo: float = 0.
     tracker_right: bool = False         # right wrist retarget to the tamper's layout (knob, put back)
     # Servo target: 'demo' = the demonstrator's basket trajectory (CPU MuJoCo); 'nominal' = the basket
     # trajectory of this tracker's own clean nominal-layout rollout in the batched Warp env.
@@ -397,6 +399,9 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0,li
     if hold.any():
         last = int(np.flatnonzero(hold)[-1])
         held[grip_row+10:last-10] = 1.
+    landing = np.zeros(rows)
+    if len(rest):
+        landing[max(0,rest[0]-30):rest[0]+60] = 1.
     # Torso attitude = pelvis attitude + waist joints; standing() takes it as absolute targets
     # (.15 rad per unit roll, .25 rad per unit pitch and yaw) and the pelvis height at .025 m per unit.
     quat = qpos[:,3:7]
@@ -418,7 +423,7 @@ def tracker_reference(model,data,amo,rows,fade='lift',freeze_right=0,fadein=0,li
     return dict(goal=goal,pinv=pinv,wrist=wrist,weight=weight,anchor=qpos[0,-14:-7].copy(),
                 obj=qpos[:,-14:-7].copy(),tick=np.asarray(data['tick'][:rows]),
                 pinv_r=pinv_r,wrist_r=wrist_r,weight_r=weight_r,anchor_r=qpos[0,-7:].copy(),
-                ws=ws,ws_r=ws_r,chute0=chute0,seat=seat,close=close,held=held,stance=stance)
+                ws=ws,ws_r=ws_r,chute0=chute0,seat=seat,close=close,held=held,stance=stance,landing=landing)
 
 
 def layout(pose,anchor,retarget):
@@ -491,7 +496,10 @@ def tracker_base(ref,k,command,lay,anchor,cfg,pose=None,servo=None,station=None,
         target[:,14:21] += torch.einsum('nij,nj->ni',ref['pinv'][k],down)
     if cfg.tracker_grip and g is not None and grip is not None:
         on = ref['held'][now]>0
-        step = torch.where(grip<cfg.tracker_grip_lo,cfg.tracker_grip_step,
+        lo = cfg.tracker_grip_lo
+        if cfg.tracker_grip_seat_lo>0:
+            lo = torch.where(ref['landing'][now]>0,cfg.tracker_grip_seat_lo,cfg.tracker_grip_lo)
+        step = torch.where(grip<lo,cfg.tracker_grip_step,
                            torch.where(grip>cfg.tracker_grip_hi,-.25*cfg.tracker_grip_step,0.))
         g.copy_(torch.where(on,(g+step).clamp(0,cfg.tracker_grip_max),g*.9))
         target[:,:7] += g[:,None]*ref['close']
